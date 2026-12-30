@@ -45,7 +45,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     Agent::new(&args)?.serve(&mut io::stdin().lock(), &mut io::stdout().lock())
 }
 
-struct Agent {
+pub struct Agent {
     root: Root,
     file_mode: u32,
     dir_mode: Mode,
@@ -59,7 +59,7 @@ fn set_modified(file: &File, modified: SystemTime) -> io::Result<()> {
 }
 
 impl Agent {
-    fn new(args: &Args) -> anyhow::Result<Self> {
+    pub fn new(args: &Args) -> anyhow::Result<Self> {
         let root = Root::new(&args.root)
             .with_context(|| format!("cannot open the root {}", args.root.display()))?;
         Ok(Self {
@@ -71,7 +71,7 @@ impl Agent {
     }
 
     /// Answers one request after another until the input ends.
-    fn serve(&self, input: &mut impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
+    pub fn serve(&self, input: &mut impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
         let (mut body, mut reply) = (Vec::new(), Vec::new());
         let mut greeted = false;
         loop {

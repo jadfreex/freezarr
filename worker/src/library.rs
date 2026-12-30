@@ -1,0 +1,214 @@
+//! The client of the library agent: starts `library.command` and asks it one thing at
+//! a time, `hello` first.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+
+use crate::fsroot::Failure;
+use crate::protocol::agent::{FrameError, Request, Response, read_frame, write_frame};
+use crate::protocol::web::ErrorCode;
+use crate::protocol::{ProtocolVersion, RelPath};
+
+pub struct Library {
+    requests: Box<dyn Write>,
+    answers: Box<dyn BufRead>,
+    /// The process that carries the two, when this started it.
+    child: Option<Child>,
+    /// The bytes of the last answer.
+    body: Vec<u8>,
+    /// Why nothing else can be asked, once the two sides are out of step.
+    broken: Option<Failure>,
+    /// Of the agent.
+    pub version: String,
+}
+
+impl Library {
+    pub fn spawn(command: &[String]) -> Result<Self, Failure> {
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| unsupported("library.command is empty"))?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| unreachable(format!("cannot start {program}: {e}")))?;
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(unreachable(format!("{program} has no pipes")));
+        };
+        Self::connect(input, BufReader::new(output), Some(child))
+    }
+
+    /// Greets the agent on the other side of the two pipes.
+    pub fn connect(
+        requests: impl Write + 'static,
+        answers: impl BufRead + 'static,
+        child: Option<Child>,
+    ) -> Result<Self, Failure> {
+        let mut library = Self {
+            requests: Box::new(requests),
+            answers: Box::new(answers),
+            child,
+            body: Vec::new(),
+            broken: None,
+            version: String::new(),
+        };
+        let hello = Request::Hello {
+            protocol: ProtocolVersion::CURRENT,
+        };
+        match library.ask(&hello, &[])? {
+            Response::Hello { version, .. } => library.version = version,
+            other => return Err(library.unexpected(&other)),
+        }
+        Ok(library)
+    }
+
+    pub fn space(&mut self, dir: &RelPath) -> Result<u64, Failure> {
+        let request = Request::Space { dir: dir.clone() };
+        match self.ask(&request, &[])? {
+            Response::Space { free_bytes } => Ok(free_bytes),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// One request, one answer. A `failed` answer is the failure it says, and the session goes
+    /// on; `library_unreachable` is for a connection that ends without an answer.
+    fn ask(&mut self, request: &Request, body: &[u8]) -> Result<Response, Failure> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        let sent = match write_frame(&mut self.requests, request, body) {
+            Ok(()) => Ok(()),
+            // An agent that gave up may have said why before the pipe broke.
+            Err(FrameError::Io(e)) => Err(e),
+            // Nothing was written.
+            Err(e) => return Err(unsupported(e.to_string())),
+        };
+        let why = match read_frame::<Response>(&mut self.answers, &mut self.body) {
+            Ok(Some(Response::Failed { code, message })) => {
+                return Err(Failure::new(code, format!("the agent says: {message}")));
+            }
+            Ok(Some(response)) => match sent {
+                Ok(()) => return Ok(response),
+                Err(e) => unreachable(format!("the connection broke: {e}")),
+            },
+            Ok(None) => unreachable("the connection ended without an answer"),
+            Err(e @ (FrameError::Io(_) | FrameError::Truncated)) => {
+                unreachable(format!("the connection broke: {e}"))
+            }
+            // An answer this version does not know stops everything.
+            Err(e) => unsupported(format!("the answer of the agent is not understood: {e}")),
+        };
+        self.broken = Some(why.clone());
+        Err(why)
+    }
+
+    fn unexpected(&mut self, response: &Response) -> Failure {
+        let why = unsupported(format!("the agent answered something else: {response:?}"));
+        self.broken = Some(why.clone());
+        why
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // The agent ends when its input does.
+        self.requests = Box::new(io::sink());
+        if let Some(mut child) = self.child.take() {
+            if self.broken.is_some() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn unreachable(message: impl Into<String>) -> Failure {
+    Failure::new(ErrorCode::LibraryUnreachable, message)
+}
+
+fn unsupported(message: impl Into<String>) -> Failure {
+    Failure::new(ErrorCode::Unsupported, message)
+}
+
+/// An agent in a thread of this process, for the tests.
+#[cfg(test)]
+pub fn in_process(root: &std::path::Path) -> Library {
+    let (requests_out, requests_in) = io::pipe().unwrap();
+    let (answers_out, mut answers_in) = io::pipe().unwrap();
+    let args = crate::agent::Args {
+        root: root.to_owned(),
+        file_mode: 0o664,
+        dir_mode: 0o2775,
+    };
+    let agent = crate::agent::Agent::new(&args).unwrap();
+    std::thread::spawn(move || {
+        let _ = agent.serve(&mut BufReader::new(requests_out), &mut answers_in);
+    });
+    Library::connect(requests_in, BufReader::new(answers_out), None).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(path: &str) -> RelPath {
+        RelPath::try_from(path.to_owned()).unwrap()
+    }
+
+    fn shell(script: &str) -> Result<Library, Failure> {
+        Library::spawn(&["sh".to_owned(), "-c".to_owned(), script.to_owned()])
+    }
+
+    fn code(connected: Result<Library, Failure>) -> ErrorCode {
+        connected.err().unwrap().code
+    }
+
+    #[test]
+    fn a_failure_keeps_its_code_and_the_session_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("out")).unwrap();
+        let mut library = in_process(dir.path());
+        assert_eq!(library.version, env!("CARGO_PKG_VERSION"));
+        let failure = library.space(&rel("out")).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported, "{failure}");
+        assert!(library.space(&rel("movies")).unwrap() > 0);
+    }
+
+    #[test]
+    fn a_connection_that_ends_without_an_answer_is_unreachable() {
+        assert_eq!(
+            code(Library::spawn(&["/nowhere/agent".to_owned()])),
+            ErrorCode::LibraryUnreachable
+        );
+        for script in ["exit 0", "exit 255", "printf '{\"body_len\":0'"] {
+            assert_eq!(
+                code(shell(script)),
+                ErrorCode::LibraryUnreachable,
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_agent_says_before_leaving_is_reported() {
+        let failed = r#"{"body_len":0,"message":{"op":"failed","code":"unsupported","message":"protocol 1, expected 2"}}"#;
+        // Without reading what it was sent, so that the pipe may break under the request.
+        let failure = shell(&format!("echo '{failed}'")).err().unwrap();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        assert!(failure.message.contains("expected 2"), "{failure}");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_understood_stops_the_session() {
+        for answer in [
+            "Welcome to library-host",
+            r#"{"body_len":0,"message":{"op":"hello","protocol":2,"version":"9"}}"#,
+            r#"{"body_len":0,"message":{"op":"hello","protocol":1,"version":"9","new":1}}"#,
+            r#"{"body_len":0,"message":{"op":"mkdir"}}"#,
+        ] {
+            let connected = shell(&format!("echo '{answer}'; cat > /dev/null"));
+            assert_eq!(code(connected), ErrorCode::Unsupported, "{answer}");
+        }
+    }
+}

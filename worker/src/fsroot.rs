@@ -11,8 +11,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, Dir, Mode, OFlags, RenameFlags, ResolveFlags, fchmod, fstatvfs, fsync, mkdirat, open,
-    openat, openat2, renameat_with, unlinkat,
+    AtFlags, Dir, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, fchmod, flock, fstat,
+    fstatvfs, fsync, mkdirat, open, openat, openat2, renameat_with, unlinkat,
 };
 use rustix::io::Errno;
 
@@ -175,6 +175,42 @@ impl Root {
             Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(RmdirOutcome::NotEmpty),
             Err(e) => Err(e),
         }
+    }
+
+    /// Creates a file that was not there, and opens it to write.
+    pub fn create_new(&self, rel: &str, mode: Mode) -> Result<File, Errno> {
+        let (folder, name) = self.parent(rel)?;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(File::from(openat(&folder, name, flags, mode)?))
+    }
+
+    /// Deletes one file and syncs its folder. One that is not there counts as deleted.
+    pub fn remove_file(&self, rel: &str) -> Result<(), Errno> {
+        let removed = self.parent(rel).and_then(|(folder, name)| {
+            unlinkat(&folder, name, AtFlags::empty())?;
+            fsync(&folder)
+        });
+        match removed {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes the lock that keeps two executions apart, held until the root is dropped. `false`
+    /// if another process has it.
+    pub fn try_lock(&self) -> Result<bool, Errno> {
+        match flock(&self.0, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(true),
+            Err(Errno::WOULDBLOCK) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `other` is the same folder, on the same filesystem.
+    pub fn is_same(&self, other: &Root) -> Result<bool, Errno> {
+        let (this, that) = (fstat(&self.0)?, fstat(&other.0)?);
+        Ok((this.st_dev, this.st_ino) == (that.st_dev, that.st_ino))
     }
 
     /// Bytes that the user running this can still write on the filesystem where `dir` is, or

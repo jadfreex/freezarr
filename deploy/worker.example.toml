@@ -1,0 +1,30 @@
+# freezarr-worker configuration. By default it is read from ~/.config/freezarr/worker.toml;
+# --config names another file.
+
+[library]
+# Starts the agent on the library host. -F /dev/null keeps the personal SSH configuration from
+# offering another key.
+command = ["ssh", "-F", "/dev/null", "-i", "/home/user/.ssh/id_freezarr", "-o", "IdentitiesOnly=yes",
+  "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
+  "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "user@library-host"]
+bandwidth_mib_s = 0          # 0 = no limit; applies to reading and to writing
+
+[archive]
+root = "/mnt/archive"
+disk_id = ""                 # printed by init-disk
+min_free_gib = 20            # space to leave free on the disk
+
+[library_limits]
+min_free_gib = 10            # space to leave free in the library when something comes back
+
+[web]                        # only for daemon mode
+url = "https://freezarr.example.com"
+token_file = "/home/user/.config/freezarr/token"  # must be readable only by its owner
+poll_seconds = 10
+
+[busy]
+user_units = []              # systemd user units that make the worker wait
+idle_commands = []           # argument lists; an exit status other than 0 means busy
+
+[power]
+inhibit_sleep = true
