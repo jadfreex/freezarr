@@ -1282,6 +1282,15 @@ fn a_copy_is_not_taken_again_once_the_cleaning_started() {
             assert!(message.contains("already started"), "{message}");
             assert_eq!(tree(&world.disk("")), before);
             assert!(world.disk(SUBTITLE).exists());
+
+            // Nor may a video be lost, even if the one that came back is not as it was.
+            date(&world.library(VIDEO_FILE), 1);
+            let videos = ["Film (2001).mkv", "Extras/making 'of' \"it\".mkv"];
+            let task = discard(&world, MOVIE, &videos, &["Film (2001).mkv"]);
+            let message = assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+            assert!(message.contains("already started"), "{message}");
+            assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+            assert_eq!(tree(&world.disk("")), before);
         }
 
         // It is said even when the app left nothing to delete.
@@ -1333,6 +1342,7 @@ fn restored() -> (World, DeleteUnit) {
             .map(|p| rel(p).unwrap())
             .to_vec(),
         files: restore(&world).unwrap(),
+        replaced: Vec::new(),
     };
     (world, task)
 }
@@ -1417,6 +1427,7 @@ fn there_and_back_leaves_the_same_tree() {
                 .filter(|p| p.as_str().ends_with(".mkv"))
                 .collect(),
             files: u.files,
+            replaced: Vec::new(),
         })
         .collect();
     world
@@ -1772,6 +1783,7 @@ fn every_unit_is_checked_before_any_copy_is_deleted() {
         unit: unit(SEASON),
         tracked: Vec::new(),
         files,
+        replaced: Vec::new(),
     };
     fs::remove_file(world.library(&format!("{SEASON}/e1.mkv"))).unwrap();
     let before = tree(&world.disk(""));
@@ -1812,4 +1824,345 @@ fn without_the_disk_nothing_comes_back_or_goes() {
     // One file went before the mark did.
     assert_eq!(files(&world.disk("")).len(), MOVIE_FILES.len() - 1);
     assert_fails(restore(&world), ErrorCode::DiskMissing);
+}
+
+// A copy may go although a video of it was replaced in the library.
+
+const UPGRADE: &str = "Film (2001) 1080p.mkv";
+
+fn rels(paths: &[&str]) -> Vec<RelPath> {
+    paths.iter().map(|p| rel(p).unwrap()).collect()
+}
+
+/// The task to delete a copy: what the library holds now, the videos the app knows there and
+/// those of the copy that the user accepts to lose.
+fn discard(world: &World, path: &str, tracked: &[&str], replaced: &[&str]) -> DeleteUnit {
+    let unit = unit(path);
+    let listed = rel(unit.as_str()).unwrap();
+    let files = world.run(|_| {}, move |engine| engine.library.list(&listed));
+    DeleteUnit {
+        unit,
+        tracked: rels(tracked),
+        files: files.unwrap(),
+        replaced: rels(replaced),
+    }
+}
+
+/// The movie as the app copies it: one video, and an extra it does not know as one.
+fn copied_by_the_app() -> World {
+    let world = World::with_movie();
+    let task = CopyUnit {
+        unit: unit(MOVIE),
+        meta: meta_by_hand(&unit(MOVIE)),
+        tracked: rels(&["Film (2001).mkv"]),
+        files: Vec::new(),
+    };
+    world
+        .run(|_| {}, |engine| engine.archive_copy(9, &[task]))
+        .unwrap();
+    world
+}
+
+/// The movie with two videos, as `archive` by hand takes them.
+fn copied_by_hand() -> World {
+    let world = World::with_movie();
+    world.archive().unwrap();
+    world
+}
+
+/// Radarr takes another video, under the same name or another.
+fn upgraded(world: &World, name: &str) {
+    fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+    let path = format!("{MOVIE}/{name}");
+    world.put(&path, "a much better video than the one that was there");
+}
+
+#[test]
+fn a_replaced_video_goes_with_the_copy_once_the_user_says_so() {
+    for name in ["Film (2001).mkv", UPGRADE] {
+        let world = copied_by_the_app();
+        upgraded(&world, name);
+        let before = tree(&world.disk(""));
+        // Not without saying so, and copying again says what to do.
+        let task = discard(&world, MOVIE, &[name], &[]);
+        assert_fails(delete(&world, &task, true), ErrorCode::Changed);
+        let message = assert_fails(world.archive(), ErrorCode::Conflict);
+        assert!(message.contains("discard the copy first"), "{message}");
+        assert_eq!(tree(&world.disk("")), before);
+
+        let task = discard(&world, MOVIE, &[name], &["Film (2001).mkv"]);
+        let library = tree(&world.library(""));
+        delete(&world, &task, true).unwrap();
+        assert_disk_is_empty(&world);
+        assert_eq!(tree(&world.library("")), library);
+        world.archive().unwrap();
+        assert_eq!(files(&world.disk("")), files(&world.library("")));
+    }
+}
+
+#[test]
+fn by_hand_the_user_is_told_what_only_the_disk_has_and_what_the_library_has() {
+    for make in [copied_by_the_app, copied_by_hand] {
+        for name in ["Film (2001).mkv", UPGRADE] {
+            let world = make();
+            upgraded(&world, name);
+            let (lost, videos, differ) = world
+                .run(
+                    |_| {},
+                    |engine| {
+                        let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+                        let names = |found: Vec<&RelPath>| -> Vec<String> {
+                            found.iter().map(|p| p.as_str().to_owned()).collect()
+                        };
+                        let shown = (
+                            names(plan.replaced.iter().map(|r| &r.path).collect()),
+                            names(plan.videos.iter().map(|f| &f.path).collect()),
+                            names(plan.differ.iter().collect()),
+                        );
+                        engine.delete(plan)?;
+                        Ok::<_, Failure>(shown)
+                    },
+                )
+                .unwrap();
+            assert_eq!(lost, ["Film (2001).mkv"]);
+            assert!(videos.iter().any(|v| v == name), "{videos:?}");
+            assert_eq!(differ, Vec::<String>::new());
+            assert_disk_is_empty(&world);
+        }
+    }
+}
+
+#[test]
+fn a_video_with_no_other_version_stays_on_the_disk() {
+    // The movie is gone. The extra that stays is not another version of it.
+    let gone = copied_by_the_app();
+    fs::remove_file(gone.library(VIDEO_FILE)).unwrap();
+    // The movie was upgraded, but the extra of a copy by hand is gone: two videos, one now.
+    let fewer = copied_by_hand();
+    upgraded(&fewer, UPGRADE);
+    fs::remove_file(fewer.library(EXTRA)).unwrap();
+
+    for world in [gone, fewer] {
+        let before = tree(&world.disk(""));
+        let message = assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+        assert!(message.contains("no other version"), "{message}");
+        assert_eq!(tree(&world.disk("")), before);
+    }
+}
+
+#[test]
+fn by_hand_an_extra_the_app_does_not_track_blocks_nothing_when_it_changes() {
+    let world = copied_by_the_app();
+    upgraded(&world, UPGRADE);
+    rewrite(&world.library(EXTRA), "another extra", false);
+    // Listed with what differs, as before the exception: it is not one of the videos.
+    let differ = delete_by_hand(&world).unwrap();
+    assert_eq!(differ, ["Extras/making 'of' \"it\".mkv"]);
+    assert_disk_is_empty(&world);
+}
+
+#[test]
+fn a_replaced_video_is_not_lost_while_anything_is_off() {
+    type Spoil = fn(&World) -> DeleteUnit;
+    const LOST: &str = "Film (2001).mkv";
+    let cases: [(&str, Spoil); 8] = [
+        ("still has it as it was copied", |world| {
+            discard(world, MOVIE, &[LOST], &[LOST])
+        }),
+        ("not a video of the copy", |world| {
+            upgraded(world, UPGRADE);
+            discard(world, MOVIE, &[UPGRADE], &[LOST, "Film (2001).es.srt"])
+        }),
+        ("not a video of the copy", |world| {
+            upgraded(world, UPGRADE);
+            discard(world, MOVIE, &[UPGRADE], &["another.mkv"])
+        }),
+        // The app knows no video there.
+        ("no other version", |world| {
+            upgraded(world, UPGRADE);
+            discard(world, MOVIE, &[], &[LOST])
+        }),
+        ("not confirmed", |world| {
+            upgraded(world, UPGRADE);
+            let mut task = discard(world, MOVIE, &[UPGRADE], &[LOST]);
+            task.files.retain(|f| f.path.as_str() != UPGRADE);
+            task
+        }),
+        // The new video changes after the user saw it.
+        ("not confirmed", |world| {
+            upgraded(world, UPGRADE);
+            let task = discard(world, MOVIE, &[UPGRADE], &[LOST]);
+            rewrite(
+                &world.library(&format!("{MOVIE}/{UPGRADE}")),
+                "other",
+                false,
+            );
+            task
+        }),
+        // A released copy is the only one, whatever else its manifest says.
+        ("already started", |world| {
+            upgraded(world, UPGRADE);
+            let manifest = world.disk(&format!("{MOVIE}/{MANIFEST}"));
+            let text = fs::read_to_string(&manifest).unwrap();
+            let released = text.replace("\"verified\"", "\"released\"");
+            assert_ne!(text, released);
+            fs::write(&manifest, released).unwrap();
+            discard(world, MOVIE, &[UPGRADE], &[LOST])
+        }),
+        // One video is replaced and said so, another is just gone.
+        ("as it was archived", |world| {
+            upgraded(world, UPGRADE);
+            fs::remove_file(world.library(SUBTITLE)).unwrap();
+            let mut task = discard(world, MOVIE, &[UPGRADE], &[LOST]);
+            task.tracked.extend(rels(&["Film (2001).es.srt"]));
+            task
+        }),
+    ];
+    for (expected, spoil) in cases {
+        let world = copied_by_the_app();
+        let task = spoil(&world);
+        let before = tree(&world.disk(""));
+        let message = assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+        assert!(message.contains(expected), "{expected}: {message}");
+        assert_eq!(tree(&world.disk("")), before, "{expected}");
+    }
+}
+
+#[test]
+fn a_new_video_that_changes_after_the_checks_stops_the_deletion() {
+    let world = copied_by_the_app();
+    upgraded(&world, UPGRADE);
+    let new = world.library(&format!("{MOVIE}/{UPGRADE}"));
+    let before = tree(&world.disk(""));
+    // By hand, the user reads the list between the checks and the deletion.
+    let result = world.run(
+        |_| {},
+        move |engine| {
+            let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+            rewrite(&new, "something else", false);
+            engine.delete(plan)
+        },
+    );
+    assert_fails(result, ErrorCode::Changed);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn deleting_a_copy_with_a_replaced_video_killed_at_any_step_ends_well_when_repeated() {
+    cut_everywhere(
+        || {
+            let world = copied_by_the_app();
+            upgraded(&world, UPGRADE);
+            let task = discard(&world, MOVIE, &[UPGRADE], &["Film (2001).mkv"]);
+            (world, task)
+        },
+        |engine, task| engine.delete_archive(std::slice::from_ref(task), true),
+        assert_disk_is_empty,
+    );
+}
+
+#[test]
+fn a_season_video_goes_only_if_each_of_its_episodes_has_another() {
+    // The video of the copy, what the library has instead, and whether it may go.
+    let cases: [(&str, &[&str], bool); 18] = [
+        ("S01E02.mkv", &["S01E03.mkv"], false),
+        ("S01E02.mkv", &["S01E02 1080p.mkv"], true),
+        ("S01E02.mkv", &["s01e02.720p-GROUP.mkv"], true),
+        ("S01E02.mkv", &["S02E02.mkv"], false),
+        ("S01E01E02.mkv", &["S01E01.mkv", "S01E02.mkv"], true),
+        ("S01E01-E02.mkv", &["S01E01.mkv", "S01E02.mkv"], true),
+        ("S01E01E02.mkv", &["S01E01 1080p.mkv"], false),
+        ("S01E01-E03.mkv", &["S01E01.mkv", "S01E03.mkv"], false),
+        ("S01E01-S01E03.mkv", &["S01E01.mkv", "S01E03.mkv"], false),
+        ("S01E02.mkv", &["S01E01-E03.mkv"], false),
+        ("S01E03.mkv", &["S01E01-E03.mkv"], true),
+        ("S01E01-02.mkv", &["S01E01.mkv", "S01E02.mkv"], false),
+        ("S01E01.mkv", &["S01E01-02.mkv"], false),
+        ("S01E01.E02.mkv", &["S01E01 1080p.mkv"], false),
+        ("S01E01 S01E02.mkv", &["S01E01 1080p.mkv"], false),
+        ("Pilot.mkv", &["S01E01.mkv"], false),
+        ("S01E01.mkv", &["Pilot.mkv"], false),
+        ("S01E01 - 24 Hours.mkv", &["S01E01.mkv"], true),
+    ];
+    for (copied, instead, may_go) in cases {
+        let world = World::new();
+        let old = format!("{SEASON}/Show - {copied}");
+        world.put(&old, "the video of the copy");
+        world
+            .run(|_| {}, |engine| engine.archive_by_hand(&unit(SEASON)))
+            .unwrap();
+        fs::remove_file(world.library(&old)).unwrap();
+        for name in instead {
+            let path = format!("{SEASON}/Show - {name}");
+            world.put(&path, "the video that the library has now");
+        }
+        let before = tree(&world.disk(""));
+        let result = world.run(
+            |_| {},
+            |engine| {
+                let plan = engine.plan_delete_by_hand(&unit(SEASON))?;
+                engine.delete(plan)
+            },
+        );
+        if may_go {
+            result.unwrap_or_else(|e| panic!("{copied} for {instead:?}: {e}"));
+            assert!(!world.disk(SEASON).exists(), "{copied} for {instead:?}");
+        } else {
+            assert_fails(result, ErrorCode::Changed);
+            assert_eq!(tree(&world.disk("")), before, "{copied} for {instead:?}");
+        }
+    }
+}
+
+#[test]
+fn a_new_episode_is_no_other_version_of_the_one_that_went() {
+    // e1 and e2 in the copy, e1 and e3 in the library: as many videos, and no other e2.
+    let world = World::new();
+    let episode = |number: u32| format!("{SEASON}/Show - S01E0{number}.mkv");
+    world.put(&episode(1), "the first episode");
+    world.put(&episode(2), "the second episode");
+    world
+        .run(|_| {}, |engine| engine.archive_by_hand(&unit(SEASON)))
+        .unwrap();
+    fs::remove_file(world.library(&episode(2))).unwrap();
+    world.put(&episode(3), "the third episode");
+    let before = tree(&world.disk(""));
+    let result = world.run(
+        |_| {},
+        |engine| engine.plan_delete_by_hand(&unit(SEASON)).map(drop),
+    );
+    let message = assert_fails(result, ErrorCode::Changed);
+    assert!(message.contains("S01E02"), "{message}");
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn the_episodes_a_name_tells_of() {
+    let held = |name| episodes(name, true).map(|e| e.into_iter().collect::<Vec<_>>());
+    let written = |name| episodes(name, false).map(|e| e.into_iter().collect::<Vec<_>>());
+    assert_eq!(held("Se7en S00E05.mkv"), Some(vec![(0, 5)]));
+    assert_eq!(held("9-1-1 - s2019e101.mkv"), Some(vec![(2019, 101)]));
+    assert_eq!(
+        held("Show.S01E01-E03.mkv"),
+        Some(vec![(1, 1), (1, 2), (1, 3)])
+    );
+    assert_eq!(written("Show.S01E01-E03.mkv"), Some(vec![(1, 1), (1, 3)]));
+    assert_eq!(
+        held("Show.S01E01-S01E03.mkv"),
+        Some(vec![(1, 1), (1, 2), (1, 3)])
+    );
+    assert_eq!(held("Show.S01E09-S02E01.mkv"), Some(vec![(1, 9), (2, 1)]));
+    for name in [
+        "Show.mkv",
+        "Show 1x02.mkv",
+        "Show - S01E01-02.mkv",
+        "S01.mkv",
+    ] {
+        assert_eq!((held(name), written(name)), (None, None), "{name}");
+    }
+    // Something that may be one more episode: only what is written counts in the library.
+    for name in ["S01E01 - E02.mkv", "S01E01+E02.mkv", "S01E01-E900.mkv"] {
+        assert_eq!(held(name), None, "{name}");
+        assert!(written(name).is_some(), "{name}");
+    }
 }

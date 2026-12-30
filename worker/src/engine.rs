@@ -45,6 +45,10 @@ pub struct DeletePlan {
     /// Files of the copy that the library does not have as they were copied. They do not stop
     /// the deletion, and go with the copy.
     pub differ: Vec<RelPath>,
+    /// Videos of the copy that the user accepts to lose: only the disk has this version.
+    pub replaced: Vec<ManifestFile>,
+    /// The videos the library has now, if any of the copy is to be lost.
+    pub videos: Vec<FileInfo>,
     manifest: Option<Manifest>,
     /// The files of the library that the checks looked at, as they were then.
     seen: Vec<FileInfo>,
@@ -338,14 +342,16 @@ impl<'a> Engine<'a> {
                         || (now.mtime_ns != record.mtime_ns
                             && self.library.hash(&rel(&path)?)? != record.sha256)
                     {
-                        let other = "the copy has another video under this name than the library";
+                        let other = "the copy has another video under this name than the library: to \
+                                 archive what the library has now, discard the copy first";
                         return Err(conflict(other).at(&path));
                     }
                 }
                 Some(_) => earlier.replaceable.push(record.clone()),
                 None if video => {
                     return Err(conflict(format!(
-                        "the copy has the video {} and the library no longer does",
+                        "the copy has the video {} and the library no longer does: to archive \
+                         what the library has now, discard the copy first",
                         record.path.as_str()
                     )));
                 }
@@ -970,9 +976,10 @@ impl<'a> Engine<'a> {
             unit,
             tracked,
             files,
+            replaced,
         } in units
         {
-            let plan = self.check_delete(unit, tracked, files, rehash);
+            let plan = self.check_delete(unit, tracked, files, replaced, rehash);
             plans.push(self.blame_disk(plan)?);
         }
         for plan in plans {
@@ -985,18 +992,46 @@ impl<'a> Engine<'a> {
     /// with the manifest, and read again.
     pub fn plan_delete_by_hand(&mut self, unit: &UnitPath) -> Result<DeletePlan, Failure> {
         require_unit(unit)?;
-        let plan = library_files(self.library, unit)
-            .and_then(|listing| self.check_delete(unit, &[], &listing, true));
+        let plan = self.plan_from_library(unit);
         self.blame_disk(plan)
     }
 
+    fn plan_from_library(&mut self, unit: &UnitPath) -> Result<DeletePlan, Failure> {
+        self.disk.check()?;
+        let manifest = self.disk.manifest(unit)?;
+        let listing = library_files(self.library, unit)?;
+        let records = manifest.as_ref().map_or(&[][..], |m| &m.files);
+        // The videos of the library, by extension, but for what the copy knows as another thing.
+        let videos: Vec<RelPath> = listing
+            .iter()
+            .map(|f| &f.path)
+            .filter(|p| {
+                is_video(p.as_str()) && !records.iter().any(|r| r.path == **p && !r.tracked)
+            })
+            .cloned()
+            .collect();
+        // Every video of the copy that the library does not have as it was. The user is shown
+        // them, and `check_delete` says whether they may be lost.
+        let replaced: Vec<RelPath> = match &manifest {
+            Some(m) if m.status == ManifestStatus::Verified && !m.release_started => records
+                .iter()
+                .filter(|r| r.tracked && !listing.iter().any(|f| as_copied(f, r)))
+                .map(|r| r.path.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.check_delete(unit, &videos, &listing, &replaced, true)
+    }
+
     /// Everything that has to hold before a copy is deleted. `confirmed` is what the library
-    /// held when the user was asked, and `tracked` what the app takes for videos.
+    /// held when the user was asked, `tracked` what the app takes for videos, and `replaced`
+    /// the videos of the copy that the user accepts to lose.
     fn check_delete(
         &mut self,
         unit: &UnitPath,
         tracked: &[RelPath],
         confirmed: &[FileInfo],
+        replaced: &[RelPath],
         rehash: bool,
     ) -> Result<DeletePlan, Failure> {
         require_unit(unit)?;
@@ -1005,6 +1040,8 @@ impl<'a> Engine<'a> {
             unit: unit.clone(),
             delete: Vec::new(),
             differ: Vec::new(),
+            replaced: Vec::new(),
+            videos: Vec::new(),
             manifest: None,
             seen: Vec::new(),
         };
@@ -1019,15 +1056,21 @@ impl<'a> Engine<'a> {
         };
         let listing = library_files(self.library, unit)?;
         let now = |path: &RelPath| listing.iter().find(|f| f.path == *path);
-        let as_recorded = |record: &ManifestFile| {
-            now(&record.path).filter(|f| (f.size, &f.mtime_ns) == (record.size, &record.mtime_ns))
-        };
+        let as_recorded =
+            |record: &ManifestFile| now(&record.path).filter(|f| as_copied(f, record));
 
         // Every video of the copy is in the library as it was. A copy without a known
-        // video asks it of every file.
+        // video asks it of every file. The exception is a video the user accepts to lose.
         let is_video = |r: &ManifestFile| r.tracked || tracked.contains(&r.path);
         let any_video = manifest.files.iter().any(is_video);
-        for record in manifest.files.iter().filter(|r| !any_video || is_video(r)) {
+        if !replaced.is_empty() {
+            plan.videos = require_other_version(&manifest, &listing, tracked, confirmed, replaced)?;
+        }
+        for record in manifest
+            .files
+            .iter()
+            .filter(|r| (!any_video || is_video(r)) && !replaced.contains(&r.path))
+        {
             let there = as_recorded(record).ok_or_else(|| {
                 changed("the library does not have it as it was archived").at(&full(&record.path))
             })?;
@@ -1051,6 +1094,7 @@ impl<'a> Engine<'a> {
                     return Err(changed("the library has another content now").at(&path));
                 }
                 Some(_) => {}
+                None if replaced.contains(&record.path) => plan.replaced.push(record.clone()),
                 None => plan.differ.push(record.path.clone()),
             }
             // Only what was copied is deleted.
@@ -1065,6 +1109,7 @@ impl<'a> Engine<'a> {
         plan.seen = listing
             .iter()
             .filter(|f| manifest.files.iter().any(|r| r.path == f.path))
+            .chain(plan.videos.iter())
             .cloned()
             .collect();
         plan.manifest = Some(manifest);
@@ -1109,6 +1154,164 @@ impl<'a> Engine<'a> {
     fn blame_disk<T>(&self, result: Result<T, Failure>) -> Result<T, Failure> {
         result.map_err(|e| self.disk.check().err().unwrap_or(e))
     }
+}
+
+/// Whether a file of the library has the size and the date of its record.
+fn as_copied(there: &FileInfo, record: &ManifestFile) -> bool {
+    (&there.path, there.size, &there.mtime_ns) == (&record.path, record.size, &record.mtime_ns)
+}
+
+/// An exception to every video having to be back: one of the copy may be lost with it if the library no longer has it
+/// as it was copied but has another version, of the movie or of each of its episodes. Returns
+/// the videos the library has.
+fn require_other_version(
+    manifest: &Manifest,
+    listing: &[FileInfo],
+    tracked: &[RelPath],
+    confirmed: &[FileInfo],
+    replaced: &[RelPath],
+) -> Result<Vec<FileInfo>, Failure> {
+    let unit = manifest.unit.as_str();
+    let full = |path: &RelPath| format!("{unit}/{}", path.as_str());
+    if manifest.status != ManifestStatus::Verified || manifest.release_started {
+        let why = "the deletion of the original already started: this copy may hold the only one \
+                   of a video";
+        return Err(changed(why).at(unit));
+    }
+    let is_video = |r: &ManifestFile| r.tracked || tracked.contains(&r.path);
+    let mut lost = Vec::new();
+    for path in replaced {
+        let record = manifest
+            .files
+            .iter()
+            .find(|r| r.path == *path && is_video(r))
+            .ok_or_else(|| changed("it is not a video of the copy").at(&full(path)))?;
+        if listing.iter().any(|f| as_copied(f, record)) {
+            return Err(changed("the library still has it as it was copied").at(&full(path)));
+        }
+        lost.push(record);
+    }
+
+    // What the library has instead is why they may be lost: the user has to have seen it.
+    let library: Vec<FileInfo> = listing
+        .iter()
+        .filter(|f| tracked.contains(&f.path))
+        .cloned()
+        .collect();
+    for now in &library {
+        if !confirmed.iter().any(|f| same_file(f, now)) {
+            return Err(changed("it was not confirmed").at(&full(&now.path)));
+        }
+    }
+
+    match manifest.kind {
+        UnitKind::Movie => {
+            let copied = manifest.files.iter().filter(|r| is_video(r)).count();
+            if library.len() < copied {
+                let why = format!(
+                    "the library does not have it as it was archived, and has no other version: \
+                     it has {} videos and the copy {copied}",
+                    library.len()
+                );
+                let first = lost
+                    .first()
+                    .map_or_else(|| unit.to_owned(), |r| full(&r.path));
+                return Err(changed(why).at(&first));
+            }
+        }
+        UnitKind::Season => {
+            let there: BTreeSet<(u32, u32)> = library
+                .iter()
+                .filter_map(|f| episodes(name_of(f.path.as_str()), false))
+                .flatten()
+                .collect();
+            for record in lost {
+                let path = full(&record.path);
+                let held = episodes(name_of(&path), true).ok_or_else(|| {
+                    let why = "its name does not say which episodes it holds: resolve it by hand";
+                    changed(why).at(&path)
+                })?;
+                if let Some((season, episode)) = held.difference(&there).next() {
+                    let why =
+                        format!("the library has no other version of S{season:02}E{episode:02}");
+                    return Err(changed(why).at(&path));
+                }
+            }
+        }
+    }
+    Ok(library)
+}
+
+/// The episodes, as season and number, that the name of a video tells of: `S02E01`,
+/// `S02E01E02` or `S02E01-E02`, in lower or upper case. `None` if it tells of none, or in a way
+/// that is not understood, like `S02E01-02`.
+///
+/// Of a video of the copy, which is about to be lost, all it may hold counts (`held`):
+/// `E01-E03` is 1, 2 and 3, and an episode written apart spoils the name. Of one of the library
+/// only what is written counts.
+fn episodes(name: &str, held: bool) -> Option<BTreeSet<(u32, u32)>> {
+    let name = name.to_ascii_lowercase();
+    let bytes = name.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let first = number(bytes, at, b's')
+            .and_then(|(season, after)| Some((season, number(bytes, after, b'e')?)));
+        let Some((season, (mut last, mut end))) = first else {
+            // As in `S01E01.E02`: there may be more in it than the forms above say.
+            let apart = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+            if held && apart && number(bytes, at, b'e').is_some() {
+                return None;
+            }
+            at += 1;
+            continue;
+        };
+        found.insert((season, last));
+        loop {
+            let dash = bytes.get(end) == Some(&b'-');
+            let mut from = end + usize::from(dash);
+            // The season said again, as in `S01E01-S01E03`: a range too.
+            if dash
+                && let Some((again, after)) = number(bytes, from, b's')
+                && again == season
+            {
+                from = after;
+            }
+            let Some((next, after)) = number(bytes, from, b'e') else {
+                break;
+            };
+            if dash && held {
+                if next.abs_diff(last) > 100 {
+                    return None;
+                }
+                found.extend((last.min(next)..=last.max(next)).map(|n| (season, n)));
+            }
+            found.insert((season, next));
+            (last, end) = (next, after);
+        }
+        if bytes.get(end) == Some(&b'-') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        at = end;
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// The number that follows `letter` at `at`, and where it ends.
+fn number(bytes: &[u8], at: usize, letter: u8) -> Option<(u32, usize)> {
+    if bytes.get(at) != Some(&letter) {
+        return None;
+    }
+    let digits = bytes[at + 1..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let end = at + 1 + digits;
+    let value = std::str::from_utf8(&bytes[at + 1..end])
+        .ok()?
+        .parse()
+        .ok()?;
+    Some((value, end))
 }
 
 /// Whether a file of the disk has the size and the date of its record.

@@ -140,6 +140,8 @@ pub struct DeleteUnit {
     pub tracked: Vec<RelPath>,
     /// What `restore_copy` returned, or `inspect` when discarding a copy.
     pub files: Vec<FileInfo>,
+    /// Videos of the copy the user accepts to lose, because the library has another version.
+    pub replaced: Vec<RelPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

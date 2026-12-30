@@ -145,6 +145,41 @@ fn the_whole_way_and_back_leaves_the_library_as_it_was() {
 }
 
 #[test]
+fn a_replaced_video_is_discarded_and_the_unit_archived_again() {
+    // Radarr takes a better video, under the same name or another one.
+    for name in ["film.mkv", "film 1080p.mkv"] {
+        let install = with_movie();
+        install.ok(&["archive", MOVIE]);
+        fs::remove_file(install.library(&video())).unwrap();
+        let new = format!("{MOVIE}/{name}");
+        install.put(&new, b"a much better video");
+        let library = files(&install.library(""));
+
+        let said = failed(install.run(&["archive", MOVIE]));
+        assert!(said.contains("conflict"), "{said}");
+        assert!(said.contains("discard the copy first"), "{said}");
+
+        let copy = files(&install.disk(""));
+        let said = failed(install.at_a_terminal(&["delete-archive", MOVIE], "yes\n"));
+        assert!(said.contains("nothing was deleted"), "{said}");
+        assert_eq!(files(&install.disk("")), copy);
+
+        let typed = format!("{MOVIE}\n");
+        let screen = succeeded(install.at_a_terminal(&["delete-archive", MOVIE], &typed));
+        let (_, lost) = screen
+            .split_once("Only the disk has this version")
+            .expect(&screen);
+        let (lost, there) = lost.split_once("the library has now").expect(&screen);
+        assert!(lost.contains(&video()), "{screen}");
+        assert!(there.contains(&new), "{screen}");
+
+        install.ok(&["archive", MOVIE]);
+        assert!(install.ok(&["verify", MOVIE]).contains("As recorded"));
+        assert_eq!(files(&install.library("")), library);
+    }
+}
+
+#[test]
 fn a_byte_changed_on_the_disk_is_found_by_verify_and_by_restore() {
     let install = with_movie();
     install.ok(&["archive", MOVIE]);

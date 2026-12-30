@@ -164,6 +164,18 @@ pub fn delete_archive(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
             println!("  {}", shown(path.as_str()));
         }
     }
+    if !plan.replaced.is_empty() {
+        println!("Only the disk has this version of these videos: deleting it is final.");
+        for file in &plan.replaced {
+            let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+            println!("{:>10}  {}", gb(file.size), shown(&path));
+        }
+        println!("These are the videos the library has now:");
+        for file in &plan.videos {
+            let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+            println!("{:>10}  {}", gb(file.size), shown(&path));
+        }
+    }
     println!(
         "Warning: this cannot tell whether Sonarr or Radarr recognize what is in the library."
     );
