@@ -66,6 +66,15 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// What [`Root::rename_noreplace`] did.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renamed {
+    Done,
+    /// Something is already there, and nothing changed.
+    Taken,
+}
+
 /// A folder that nothing done through it can leave.
 pub struct Root(OwnedFd);
 
@@ -135,18 +144,25 @@ impl Root {
         Ok(())
     }
 
-    /// Renames without ever replacing what is at `to`, and syncs its folder.
-    pub fn rename_noreplace(&self, from: &str, to: &str) -> Result<(), Errno> {
+    /// Renames a file without ever replacing what is at `to`, and syncs its folder.
+    pub fn rename_noreplace(&self, from: &str, to: &str) -> Result<Renamed, Failure> {
         let (from_folder, from_name) = self.parent(from)?;
         let (to_folder, to_name) = self.parent(to)?;
-        renameat_with(
-            &from_folder,
-            from_name,
-            &to_folder,
-            to_name,
-            RenameFlags::NOREPLACE,
-        )?;
-        fsync(&to_folder)
+        let flags = RenameFlags::NOREPLACE;
+        match renameat_with(&from_folder, from_name, &to_folder, to_name, flags) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return Ok(Renamed::Taken),
+            // What a filesystem that does not know the flag answers, NFS among them.
+            Err(Errno::INVAL) => {
+                return Err(Failure::new(
+                    ErrorCode::Unsupported,
+                    "the filesystem cannot rename without overwriting",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        fsync(&to_folder)?;
+        Ok(Renamed::Done)
     }
 
     /// Deletes a folder only if it is empty. One that is not there counts as deleted.
@@ -311,7 +327,8 @@ mod tests {
             assert!(root.list(&path).is_err(), "{path}");
             assert!(root.free_bytes(&path).is_err(), "{path}");
             assert!(root.rmdir_empty(&path).is_err(), "{path}");
-            assert!(root.rename_noreplace("inside", &path).is_err(), "{path}");
+            let onto = root.rename_noreplace("inside", &path);
+            assert_ne!(onto, Ok(Renamed::Done), "{path}");
             // As a source, a final symlink is renamed itself, which stays inside.
             if path != "final" {
                 assert!(root.rename_noreplace(&path, "moved").is_err(), "{path}");
@@ -378,10 +395,21 @@ mod tests {
         let (dir, root) = sandbox();
         let at = |rel: &str| dir.path().join("root").join(rel);
         fs::write(at("a/new"), "new").unwrap();
-        assert_eq!(root.rename_noreplace("a/new", "inside"), Err(Errno::EXIST));
+        assert_eq!(root.rename_noreplace("a/new", "inside"), Ok(Renamed::Taken));
         assert_eq!(fs::read_to_string(at("inside")).unwrap(), "inside");
-        root.rename_noreplace("a/new", "a/newer").unwrap();
+        assert_eq!(root.rename_noreplace("a/new", "a/newer"), Ok(Renamed::Done));
         assert_eq!(fs::read_to_string(at("a/newer")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_rename_the_kernel_calls_invalid_is_unsupported() {
+        // A test cannot mount a filesystem without `RENAME_NOREPLACE`. The kernel gives the
+        // same answer to a folder moved under itself.
+        let (dir, root) = sandbox();
+        let failure = root.rename_noreplace("a", "a/under").unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        assert!(failure.message.contains("without overwriting"), "{failure}");
+        assert!(dir.path().join("root/a").is_dir());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use anyhow::Context;
 use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, unlinkat};
 use rustix::io::Errno;
 
-use crate::fsroot::{Failure, Root, mtime_ns, stat_at};
+use crate::fsroot::{Failure, Renamed, Root, mtime_ns, stat_at};
 use crate::hash::hash_from_disk;
 use crate::protocol::ProtocolVersion;
 use crate::protocol::agent::{
@@ -244,9 +244,9 @@ impl Agent {
         file.set_permissions(Permissions::from_mode(self.file_mode))?;
         set_modified(&file, modified)?;
         file.sync_all()?;
-        match self.root.rename_noreplace(tmp, path) {
-            Err(Errno::EXIST) => self.reuse(tmp, &temporary, path, sha256, modified),
-            renamed => Ok(renamed?),
+        match self.root.rename_noreplace(tmp, path)? {
+            Renamed::Done => Ok(()),
+            Renamed::Taken => self.reuse(tmp, &temporary, path, sha256, modified),
         }
     }
 
