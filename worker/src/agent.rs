@@ -49,6 +49,13 @@ struct Agent {
     root: Root,
     file_mode: u32,
     dir_mode: Mode,
+    /// Dates a file that was already there. Only the tests replace it: they cannot make a file
+    /// of another user, which is what the system refuses to date.
+    set_date: fn(&File, SystemTime) -> io::Result<()>,
+}
+
+fn set_modified(file: &File, modified: SystemTime) -> io::Result<()> {
+    file.set_times(FileTimes::new().set_modified(modified))
 }
 
 impl Agent {
@@ -59,6 +66,7 @@ impl Agent {
             root,
             file_mode: args.file_mode,
             dir_mode: Mode::from_raw_mode(args.dir_mode),
+            set_date: set_modified,
         })
     }
 
@@ -234,22 +242,24 @@ impl Agent {
             ));
         }
         file.set_permissions(Permissions::from_mode(self.file_mode))?;
-        file.set_times(FileTimes::new().set_modified(modified))?;
+        set_modified(&file, modified)?;
         file.sync_all()?;
         match self.root.rename_noreplace(tmp, path) {
-            Err(Errno::EXIST) => self.reuse(tmp, &temporary, path, sha256),
+            Err(Errno::EXIST) => self.reuse(tmp, &temporary, path, sha256, modified),
             renamed => Ok(renamed?),
         }
     }
 
-    /// Something is already at `path`. With the same content it stays as it is and the
-    /// temporary goes; with anything else, both stay.
+    /// Something is already at `path`. With the same content it stays, takes the date of the
+    /// commit and the temporary goes. With anything else, or if it cannot be dated, both
+    /// stay.
     fn reuse(
         &self,
         tmp: &str,
         temporary: &Metadata,
         path: &str,
         sha256: &str,
+        modified: SystemTime,
     ) -> Result<(), Failure> {
         let (folder, name) = self.root.parent(path)?;
         let there = stat_at(&folder, name)?;
@@ -263,6 +273,19 @@ impl Agent {
                 ErrorCode::Conflict,
                 "something else is already there",
             ));
+        }
+        if there.modified()? != modified {
+            // The date is all that changes: not its permissions, owner or content.
+            let file = self.root.open_file(path)?;
+            (self.set_date)(&file, modified).map_err(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied => Failure::new(
+                    ErrorCode::Conflict,
+                    "the same file is already there with another date, which only its owner \
+                     can change",
+                ),
+                _ => e.into(),
+            })?;
+            file.sync_all()?;
         }
         // It may come from an attempt that died before the folder reached the disk.
         fsync(&folder)?;
@@ -455,6 +478,10 @@ mod tests {
 
         fn content(&self, rel: &str) -> String {
             fs::read_to_string(self.path(rel)).unwrap()
+        }
+
+        fn date(&self, rel: &str) -> String {
+            mtime_ns(&fs::metadata(self.path(rel)).unwrap())
         }
 
         fn mode(&self, rel: &str) -> u32 {
@@ -650,6 +677,8 @@ mod tests {
         library.put("m/folder/f", "");
         library.put("m/copy", "ours!!");
         symlink("copy", library.path("m/link")).unwrap();
+        let dates = || ["m/video.mkv", "m/copy"].map(|f| library.date(f));
+        let untouched = dates();
         // A file, a folder, a symlink even to the same content, and the temporary itself.
         for destination in ["m/video.mkv", "m/folder", "m/link", tmp] {
             let answer = library.ask(commit(tmp, destination, b"ours!!"));
@@ -658,14 +687,47 @@ mod tests {
         }
         assert_eq!(library.content("m/video.mkv"), "theirs");
         assert!(library.path("m/link").is_symlink());
+        assert_eq!(dates(), untouched);
 
-        // With the same content, what is there is used as it is.
+        // With the same content, what is there is used: the same file and permissions, with
+        // the date of the commit.
+        fs::set_permissions(library.path("m/copy"), Permissions::from_mode(0o600)).unwrap();
         let before = fs::metadata(library.path("m/copy")).unwrap();
         assert_eq!(library.ask(commit(tmp, "m/copy", b"ours!!")), COMMITTED);
         let after = fs::metadata(library.path("m/copy")).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(library.content("m/copy"), "ours!!");
+        assert_eq!(library.date("m/copy"), MTIME);
+        assert_eq!(library.mode("m/copy"), 0o600);
+        assert!(!library.path(tmp).exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_dated_keeps_the_temporary() {
+        let mut library = Library::new();
+        // What the system answers to who does not own the file.
+        library.agent.set_date = |_, _| Err(Errno::PERM.into());
+        let tmp = "m/.freezarr-1-0.tmp";
+        library.put(tmp, "ours!!");
+        library.put("m/video.mkv", "ours!!");
+        let before = library.date("m/video.mkv");
+
+        let answer = library.ask(commit(tmp, "m/video.mkv", b"ours!!"));
+        let Response::Failed { code, message } = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(code, ErrorCode::Conflict);
+        assert!(message.contains("another date"), "{message}");
+        assert_eq!(library.content(tmp), "ours!!");
+        assert_eq!(library.content("m/video.mkv"), "ours!!");
+        assert_eq!(library.date("m/video.mkv"), before);
+
+        // A date that is already right needs no owner.
+        let video = File::open(library.path("m/video.mkv")).unwrap();
+        set_modified(&video, system_time(MTIME).unwrap()).unwrap();
         assert_eq!(
-            (after.ino(), mtime_ns(&after)),
-            (before.ino(), mtime_ns(&before))
+            library.ask(commit(tmp, "m/video.mkv", b"ours!!")),
+            COMMITTED
         );
         assert!(!library.path(tmp).exists());
     }
