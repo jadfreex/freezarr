@@ -116,8 +116,8 @@ impl Agent {
             Request::List { dir } => Response::List {
                 files: self.root.list(dir.as_str())?,
             },
-            Request::Space {} => Response::Space {
-                free_bytes: self.root.free_bytes()?,
+            Request::Space { dir } => Response::Space {
+                free_bytes: self.root.free_bytes(dir.as_str())?,
             },
             Request::Read { path, offset, len } => {
                 self.read(path.as_str(), *offset, *len, reply)?;
@@ -393,6 +393,10 @@ mod tests {
         Request::RmdirEmpty { dir: rel(dir) }
     }
 
+    fn space(dir: &str) -> Request {
+        Request::Space { dir: rel(dir) }
+    }
+
     fn commit(tmp: &str, path: &str, content: &[u8]) -> Request {
         Request::Commit {
             tmp: rel(tmp),
@@ -571,8 +575,24 @@ mod tests {
             );
             assert_eq!(library.list(&folder), []);
         }
-        let space = library.ask(Request::Space {});
-        assert!(matches!(space, Response::Space { free_bytes } if free_bytes > 0));
+    }
+
+    #[test]
+    fn space_is_asked_for_a_folder_that_may_not_be_there_yet() {
+        let library = Library::new();
+        library.put("tv/Show/Season 01/e1.mkv", "video");
+        for dir in [
+            "tv/Show/Season 01",
+            "tv/Show/Season 02",
+            "movies/Gone (2001)/Extras",
+        ] {
+            let answer = library.ask(space(dir));
+            assert!(
+                matches!(answer, Response::Space { free_bytes } if free_bytes > 0),
+                "{dir}: {answer:?}"
+            );
+        }
+        assert!(!library.path("movies").exists());
     }
 
     #[test]
@@ -750,6 +770,8 @@ mod tests {
             mkdir("out/new"),
             remove("out", &listed),
             rmdir("out/empty"),
+            space("out"),
+            space("out/gone/deeper"),
         ];
         for request in requests {
             assert_fails(library.ask(request), ErrorCode::Unsupported);
@@ -805,7 +827,7 @@ mod tests {
     fn a_message_over_the_limits_ends_the_session_with_an_error() {
         let long_line = vec![b' '; MAX_LINE + 1];
         let big_body = format!(
-            "{{\"body_len\":{},\"message\":{{\"op\":\"space\"}}}}",
+            "{{\"body_len\":{},\"message\":{{\"op\":\"space\",\"dir\":\"a\"}}}}",
             MAX_BODY + 1
         );
         for bad in [long_line, big_body.into_bytes()] {

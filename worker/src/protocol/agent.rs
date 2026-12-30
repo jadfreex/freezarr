@@ -107,7 +107,10 @@ pub enum Request {
     List {
         dir: RelPath,
     },
-    Space {},
+    /// Of the filesystem where `dir` is, or would be once created.
+    Space {
+        dir: RelPath,
+    },
     Read {
         path: RelPath,
         offset: u64,
@@ -196,14 +199,21 @@ pub enum RmdirOutcome {
 mod tests {
     use super::*;
 
-    const SPACE: &str = r#"{"body_len":0,"message":{"op":"space"}}"#;
+    const SPACE: &str = r#"{"body_len":0,"message":{"op":"space","dir":"a"}}"#;
+
+    /// The message in [`SPACE`].
+    fn space() -> Request {
+        let dir = RelPath::try_from("a".to_owned()).unwrap();
+        Request::Space { dir }
+    }
 
     fn read(input: &[u8]) -> Result<Option<Request>, FrameError> {
         read_frame(&mut &input[..], &mut Vec::new())
     }
 
     fn header(body_len: u64) -> Vec<u8> {
-        format!("{{\"body_len\":{body_len},\"message\":{{\"op\":\"space\"}}}}\n").into_bytes()
+        let header = SPACE.replace("\"body_len\":0", &format!("\"body_len\":{body_len}"));
+        format!("{header}\n").into_bytes()
     }
 
     #[test]
@@ -213,16 +223,13 @@ mod tests {
         let body = b"\n{\0 binary";
         let mut wire = Vec::new();
         write_frame(&mut wire, &write, body).unwrap();
-        write_frame(&mut wire, &Request::Space {}, &[]).unwrap();
+        write_frame(&mut wire, &space(), &[]).unwrap();
 
         let mut input = &wire[..];
         let mut read = Vec::new();
         assert_eq!(read_frame(&mut input, &mut read).unwrap(), Some(write));
         assert_eq!(read, body);
-        assert_eq!(
-            read_frame(&mut input, &mut read).unwrap(),
-            Some(Request::Space {})
-        );
+        assert_eq!(read_frame(&mut input, &mut read).unwrap(), Some(space()));
         assert_eq!(read, b"");
         assert_eq!(read_frame::<Request>(&mut input, &mut read).unwrap(), None);
     }
@@ -236,7 +243,7 @@ mod tests {
             line.push(b'\n');
             line
         };
-        assert_eq!(read(&line(MAX_LINE)).unwrap(), Some(Request::Space {}));
+        assert_eq!(read(&line(MAX_LINE)).unwrap(), Some(space()));
         assert!(matches!(
             read(&line(MAX_LINE + 1)),
             Err(FrameError::LineTooLong)
@@ -252,7 +259,7 @@ mod tests {
     fn a_body_over_the_limit_is_refused_before_it_is_read() {
         let mut wire = header(MAX_BODY as u64);
         wire.resize(wire.len() + MAX_BODY, 7);
-        assert_eq!(read(&wire).unwrap(), Some(Request::Space {}));
+        assert_eq!(read(&wire).unwrap(), Some(space()));
         // There is no body here: asking for it would be `Truncated`.
         for len in [MAX_BODY as u64 + 1, u64::MAX] {
             assert!(matches!(
@@ -275,7 +282,7 @@ mod tests {
         let mut wire = Vec::new();
         let body = vec![0; MAX_BODY + 1];
         assert!(matches!(
-            write_frame(&mut wire, &Request::Space {}, &body),
+            write_frame(&mut wire, &space(), &body),
             Err(FrameError::BodyTooLong(_))
         ));
         let long = Response::Hash {

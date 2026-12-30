@@ -161,10 +161,24 @@ impl Root {
         }
     }
 
-    /// Bytes that the user running this can still write.
-    pub fn free_bytes(&self) -> Result<u64, Errno> {
-        let filesystem = fstatvfs(&self.0)?;
+    /// Bytes that the user running this can still write on the filesystem where `dir` is, or
+    /// would be once created.
+    pub fn free_bytes(&self, dir: &str) -> Result<u64, Errno> {
+        let filesystem = fstatvfs(self.closest_folder(dir)?)?;
         Ok(filesystem.f_bavail.saturating_mul(filesystem.f_frsize))
+    }
+
+    /// `dir`, or the closest folder above it that is there, down to the root.
+    fn closest_folder(&self, dir: &str) -> Result<OwnedFd, Errno> {
+        let mut folder = dir;
+        loop {
+            match self.open_beneath(folder, FOLDER) {
+                Err(Errno::NOENT) if folder != "." => {
+                    folder = folder.rsplit_once('/').map_or(".", |(above, _)| above);
+                }
+                opened => return opened,
+            }
+        }
     }
 
     /// Every file under `dir`, ordered, with paths relative to it. None if `dir` is not there.
@@ -295,6 +309,7 @@ mod tests {
         for (path, _) in escapes(&dir) {
             assert!(root.mkdir_all(&path, Mode::RWXU).is_err(), "{path}");
             assert!(root.list(&path).is_err(), "{path}");
+            assert!(root.free_bytes(&path).is_err(), "{path}");
             assert!(root.rmdir_empty(&path).is_err(), "{path}");
             assert!(root.rename_noreplace("inside", &path).is_err(), "{path}");
             // As a source, a final symlink is renamed itself, which stays inside.
@@ -367,7 +382,34 @@ mod tests {
         assert_eq!(fs::read_to_string(at("inside")).unwrap(), "inside");
         root.rename_noreplace("a/new", "a/newer").unwrap();
         assert_eq!(fs::read_to_string(at("a/newer")).unwrap(), "new");
-        assert!(root.free_bytes().unwrap() > 0);
+    }
+
+    #[test]
+    fn space_is_measured_at_the_closest_folder_that_is_there() {
+        let (dir, root) = sandbox();
+        let at = |rel: &str| dir.path().join("root").join(rel);
+        fs::create_dir(at("a/b")).unwrap();
+        for (asked, measured) in [
+            ("a/b", "a/b"),
+            ("a/b/gone", "a/b"),
+            ("a/gone/deeper/still", "a"),
+            ("gone/deeper", "."),
+        ] {
+            let folder = File::from(root.closest_folder(asked).unwrap());
+            let inode = |m: Metadata| m.ino();
+            assert_eq!(
+                inode(folder.metadata().unwrap()),
+                inode(fs::metadata(at(measured)).unwrap()),
+                "{asked}"
+            );
+            assert!(root.free_bytes(asked).unwrap() > 0, "{asked}");
+        }
+        // A link is refused, also when what is asked for under it is not there.
+        for path in ["middle", "middle/gone/deeper", "final", "final/gone"] {
+            assert_eq!(root.free_bytes(path), Err(Errno::LOOP), "{path}");
+        }
+        // A file is in the way: nothing can be created under it.
+        assert_eq!(root.free_bytes("inside/gone"), Err(Errno::NOTDIR));
     }
 
     #[test]
