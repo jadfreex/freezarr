@@ -4,20 +4,23 @@
 //! (`openat2` with `BENEATH` and `NO_SYMLINKS`), and whatever creates, renames or deletes
 //! works on an open parent folder and a single name.
 
-use std::fs::{File, Metadata};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, FileTimes, Metadata};
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{
     AtFlags, Dir, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, fchmod, flock, fstat,
-    fstatvfs, fsync, mkdirat, open, openat, openat2, renameat_with, unlinkat,
+    fstatvfs, fsync, mkdirat, open, openat, openat2, renameat, renameat_with, unlinkat,
 };
 use rustix::io::Errno;
 
 use crate::protocol::RelPath;
-use crate::protocol::agent::RmdirOutcome;
+use crate::protocol::agent::{RmdirOutcome, is_temp_name};
 use crate::protocol::web::{ErrorCode, FileInfo};
 
 /// How folders are opened: readable, so that they can be listed and synced.
@@ -39,6 +42,11 @@ impl Failure {
             code,
             message: message.into(),
         }
+    }
+
+    /// The same failure, saying which file it was: the messages here do not.
+    pub fn at(self, path: &str) -> Self {
+        Self::new(self.code, format!("{path}: {}", self.message))
     }
 }
 
@@ -185,6 +193,62 @@ impl Root {
         Ok(File::from(openat(&folder, name, flags, mode)?))
     }
 
+    /// Opens a temporary of freezarr to read and write it, creating it if it is not there. It
+    /// must be a file with one name: with more, it is also someone else's.
+    pub fn open_temporary(&self, rel: &str) -> Result<File, Failure> {
+        let (folder, name) = self.parent(rel)?;
+        if !is_temp_name(name) {
+            return Err(Failure::new(
+                ErrorCode::Unsupported,
+                "not the name of a freezarr temporary",
+            ));
+        }
+        // `NONBLOCK`: a FIFO with that name must fail, not wait for a reader.
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = File::from(openat(&folder, name, flags, Mode::RUSR | Mode::WUSR)?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(Failure::new(
+                ErrorCode::Unsupported,
+                "the temporary is not a file of its own",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Renames over what is at `to`, and syncs its folder. Only the manifest of a unit is ever
+    /// replaced; every other rename is [`Root::rename_noreplace`].
+    pub fn replace(&self, from: &str, to: &str) -> Result<(), Errno> {
+        let (from_folder, from_name) = self.parent(from)?;
+        let (to_folder, to_name) = self.parent(to)?;
+        renameat(&from_folder, from_name, &to_folder, to_name)?;
+        fsync(&to_folder)
+    }
+
+    /// Syncs the folder that holds `rel`.
+    pub fn sync_parent(&self, rel: &str) -> Result<(), Errno> {
+        fsync(&self.parent(rel)?.0)
+    }
+
+    /// What one folder holds: each name and what it is, a symlink being itself and not what it
+    /// points at.
+    pub fn entries(&self, rel: &str) -> Result<Vec<(OsString, Metadata)>, Failure> {
+        let folder = self.open_beneath(rel, FOLDER)?;
+        let mut entries = Vec::new();
+        for entry in Dir::read_from(&folder)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let name = OsStr::from_bytes(name).to_owned();
+            let metadata = stat_at(&folder, &name)?;
+            entries.push((name, metadata));
+        }
+        Ok(entries)
+    }
+
     /// Deletes one file and syncs its folder. One that is not there counts as deleted.
     pub fn remove_file(&self, rel: &str) -> Result<(), Errno> {
         let removed = self.parent(rel).and_then(|(folder, name)| {
@@ -248,7 +312,7 @@ impl Root {
 }
 
 /// The metadata of `name` in `folder`; of the link itself if it is a symlink.
-pub fn stat_at(folder: &OwnedFd, name: &str) -> Result<Metadata, Errno> {
+pub fn stat_at(folder: &OwnedFd, name: impl rustix::path::Arg) -> Result<Metadata, Errno> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = File::from(openat(folder, name, flags, Mode::empty())?);
     file.metadata()
@@ -258,6 +322,31 @@ pub fn stat_at(folder: &OwnedFd, name: &str) -> Result<Metadata, Errno> {
 /// The modification time as the protocols write it: nanoseconds, in text.
 pub fn mtime_ns(metadata: &Metadata) -> String {
     (i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())).to_string()
+}
+
+/// The opposite of [`mtime_ns`].
+pub fn system_time(mtime_ns: &str) -> Result<SystemTime, Failure> {
+    const SECOND: u128 = 1_000_000_000;
+    let time = mtime_ns.parse::<i128>().ok().and_then(|ns| {
+        let seconds = u64::try_from(ns.unsigned_abs() / SECOND).ok()?;
+        let distance = Duration::new(seconds, (ns.unsigned_abs() % SECOND) as u32);
+        if ns < 0 {
+            UNIX_EPOCH.checked_sub(distance)
+        } else {
+            UNIX_EPOCH.checked_add(distance)
+        }
+    });
+    time.ok_or_else(|| {
+        Failure::new(
+            ErrorCode::Unsupported,
+            "mtime_ns is not a time in nanoseconds",
+        )
+    })
+}
+
+/// Sets the modification date of an open file, and nothing else.
+pub fn set_modified(file: &File, modified: SystemTime) -> io::Result<()> {
+    file.set_times(FileTimes::new().set_modified(modified))
 }
 
 fn walk(folder: &OwnedFd, prefix: &str, files: &mut Vec<FileInfo>) -> Result<(), Failure> {
@@ -297,15 +386,24 @@ fn walk(folder: &OwnedFd, prefix: &str, files: &mut Vec<FileInfo>) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn times_keep_their_nanoseconds_on_both_sides_of_1970() {
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            system_time("-1000000001").unwrap(),
+            UNIX_EPOCH - second - Duration::from_nanos(1)
+        );
+        assert_eq!(system_time("1000000000").unwrap(), UNIX_EPOCH + second);
+        assert!(system_time("now").is_err());
+    }
 
     /// A root, with something to escape to next to it.
     fn sandbox() -> (TempDir, Root) {

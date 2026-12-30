@@ -2,11 +2,11 @@ mod agent;
 mod archive;
 mod commands;
 mod config;
+mod engine;
 mod fsroot;
 mod hash;
 mod library;
-// The web's messages and the manifest are not used until the engine and the daemon exist. The
-// tests use them.
+// Some of the web's messages are not used until the daemon exists. The tests use them.
 #[cfg_attr(not(test), expect(dead_code))]
 mod protocol;
 
@@ -15,6 +15,8 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+
+use crate::protocol::UnitPath;
 
 /// Archives movies and seasons to an external disk and brings them back.
 #[derive(Parser)]
@@ -35,6 +37,26 @@ enum Command {
     InitDisk,
     /// Check the configuration, the disk, the connection, the versions and the space.
     Check,
+    /// List the files of a movie or a season in the library.
+    Inspect(Unit),
+    /// Copy a unit to the disk and verify it. Deletes nothing.
+    Archive(Unit),
+    /// Read the copy of a unit again from the disk and compare it with its manifest.
+    Verify(Unit),
+    /// List what is archived.
+    List,
+}
+
+#[derive(clap::Args)]
+struct Unit {
+    /// The folder of a movie or of a season, relative to the media folder, such as
+    /// "movies/Title (2001)".
+    #[arg(value_parser = unit_path)]
+    unit: UnitPath,
+}
+
+fn unit_path(text: &str) -> Result<UnitPath, String> {
+    UnitPath::try_from(text.to_owned()).map_err(|e| e.to_string())
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
@@ -48,6 +70,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Agent(args) => agent::run(args),
         Command::InitDisk => commands::init_disk(&path()?),
         Command::Check => commands::check(&path()?),
+        Command::Inspect(Unit { unit }) => commands::inspect(&path()?, unit),
+        Command::Archive(Unit { unit }) => commands::archive(&path()?, &unit),
+        Command::Verify(Unit { unit }) => commands::verify(&path()?, &unit),
+        Command::List => commands::list(&path()?),
     }
 }
 

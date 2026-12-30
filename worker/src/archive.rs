@@ -1,6 +1,6 @@
-//! The archive disk: the mark that says it is there, and its space.
+//! The archive disk: its mark, its manifests, its files and its space.
 
-use std::fs::{File, FileTimes, Permissions};
+use std::fs::{File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,21 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::fsroot::{Failure, Renamed, Root, stat_at};
-use crate::protocol::web::ErrorCode;
+use crate::hash::{hash_from_disk, hex};
+use crate::protocol::UnitPath;
+use crate::protocol::agent::is_temp_name;
+use crate::protocol::manifest::Manifest;
+use crate::protocol::web::{ErrorCode, FileInfo, UnreadableManifest};
 
 pub const MARK: &str = ".freezarr-disk.json";
-/// Of the files on the disk, whatever the library has.
+/// The record next to the files of each unit.
+pub const MANIFEST: &str = ".freezarr.json";
+/// Of the files and folders on the disk, whatever the library has.
 pub const FILE_MODE: u32 = 0o644;
+pub const FOLDER_MODE: u32 = 0o755;
 
+/// A manifest of this size would list a hundred thousand files.
+const MANIFEST_LIMIT: u64 = 16 << 20;
 const FILESYSTEMS: &str = "freezarr needs a local Linux filesystem: ext4, XFS or Btrfs";
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +79,200 @@ impl Disk {
     pub fn free_bytes(&self) -> Result<u64, Failure> {
         Ok(self.root.free_bytes(".")?)
     }
+
+    pub fn mkdir(&self, dir: &str) -> Result<(), Failure> {
+        Ok(self.root.mkdir_all(dir, Mode::from_raw_mode(FOLDER_MODE))?)
+    }
+
+    /// Every file of a folder, temporaries and manifest included.
+    pub fn list(&self, dir: &str) -> Result<Vec<FileInfo>, Failure> {
+        self.root.list(dir)
+    }
+
+    /// What is at `rel`, of the link itself if it is a symlink. `None` if nothing is.
+    pub fn metadata(&self, rel: &str) -> Result<Option<Metadata>, Failure> {
+        let found = self
+            .root
+            .parent(rel)
+            .and_then(|(folder, name)| stat_at(&folder, name));
+        match found {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn open_file(&self, rel: &str) -> Result<File, Failure> {
+        self.root.open_file(rel)
+    }
+
+    /// SHA-256 of a file, read from the disk and not from the cache.
+    pub fn hash(&self, rel: &str) -> Result<String, Failure> {
+        // Says why, if it is not a file that can be read.
+        self.root.open_file(rel)?;
+        Ok(hash_from_disk(&self.root, rel)?)
+    }
+
+    pub fn temporary(&self, rel: &str) -> Result<File, Failure> {
+        self.root.open_temporary(rel)
+    }
+
+    pub fn rename_noreplace(&self, from: &str, to: &str) -> Result<Renamed, Failure> {
+        self.root.rename_noreplace(from, to)
+    }
+
+    pub fn sync_parent(&self, rel: &str) -> Result<(), Failure> {
+        Ok(self.root.sync_parent(rel)?)
+    }
+
+    /// Deletes one file. One that is not there counts as deleted.
+    pub fn remove_file(&self, rel: &str) -> Result<(), Failure> {
+        Ok(self.root.remove_file(rel)?)
+    }
+
+    /// Deletes the temporaries of freezarr under `dir`, except the ones in `keep`.
+    pub fn remove_temporaries(&self, dir: &str, keep: &[String]) -> Result<(), Failure> {
+        for file in self.list(dir)? {
+            let path = format!("{dir}/{}", file.path.as_str());
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            if is_temp_name(name) && !keep.contains(&path) {
+                self.remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The manifest of `unit`, if it has one. One that cannot be read stops whoever asks: it is
+    /// neither changed nor deleted.
+    pub fn manifest(&self, unit: &UnitPath) -> Result<Option<Manifest>, Failure> {
+        let path = format!("{}/{MANIFEST}", unit.as_str());
+        if self.metadata(&path)?.is_none() {
+            return Ok(None);
+        }
+        self.read_manifest(unit).map(Some).map_err(|why| {
+            let message = format!("{path}: {why}");
+            Failure::new(ErrorCode::Unsupported, message)
+        })
+    }
+
+    fn read_manifest(&self, unit: &UnitPath) -> Result<Manifest, String> {
+        let path = format!("{}/{MANIFEST}", unit.as_str());
+        let file = self.root.open_file(&path).map_err(|e| e.to_string())?;
+        let mut text = Vec::new();
+        file.take(MANIFEST_LIMIT)
+            .read_to_end(&mut text)
+            .map_err(|e| e.to_string())?;
+        let manifest: Manifest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        if manifest.unit != *unit {
+            let other = manifest.unit.as_str();
+            return Err(format!("it is the manifest of another folder, {other:?}"));
+        }
+        Ok(manifest)
+    }
+
+    /// Writes a manifest to `temporary`, syncs it and renames it into place. With
+    /// `replace`, over the one that was read before.
+    pub fn write_manifest(
+        &self,
+        manifest: &Manifest,
+        temporary: &str,
+        replace: bool,
+    ) -> Result<(), Failure> {
+        let path = format!("{}/{MANIFEST}", manifest.unit.as_str());
+        let mut text = serde_json::to_vec_pretty(manifest).map_err(io::Error::from)?;
+        text.push(b'\n');
+        let mut file = self.temporary(temporary)?;
+        file.set_len(0)?;
+        file.write_all(&text)?;
+        file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+        file.sync_all()?;
+        if replace {
+            return Ok(self.root.replace(temporary, &path)?);
+        }
+        match self.root.rename_noreplace(temporary, &path)? {
+            Renamed::Done => Ok(()),
+            Renamed::Taken => Err(Failure::new(
+                ErrorCode::Conflict,
+                format!("{path}: another manifest appeared"),
+            )),
+        }
+    }
+
+    /// Every manifest on the disk, ordered by unit. The ones that cannot be read are listed
+    /// apart, and hide no other.
+    pub fn manifests(&self) -> Result<(Vec<Manifest>, Vec<UnreadableManifest>), Failure> {
+        let mut found = (Vec::new(), Vec::new());
+        for (name, metadata) in self.root.entries(".")? {
+            // Not what the filesystem and the desktop keep for themselves at the top.
+            let Some(name) = name.to_str() else { continue };
+            if metadata.is_dir() && !name.starts_with('.') && name != "lost+found" {
+                self.walk(name, &mut found);
+            }
+        }
+        found.0.sort_by(|a, b| a.unit.cmp(&b.unit));
+        found.1.sort_by(|a, b| a.unit.cmp(&b.unit));
+        Ok(found)
+    }
+
+    fn walk(&self, dir: &str, found: &mut (Vec<Manifest>, Vec<UnreadableManifest>)) {
+        let Ok(unit) = UnitPath::try_from(dir.to_owned()) else {
+            return;
+        };
+        let entries = match self.root.entries(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                let reason = e.to_string();
+                found.1.push(UnreadableManifest { unit, reason });
+                return;
+            }
+        };
+        for (name, metadata) in entries {
+            let Some(name) = name.to_str() else { continue };
+            if name == MANIFEST {
+                match self.read_manifest(&unit) {
+                    Ok(manifest) => found.0.push(manifest),
+                    Err(reason) => found.1.push(UnreadableManifest {
+                        unit: unit.clone(),
+                        reason,
+                    }),
+                }
+            } else if metadata.is_dir() {
+                self.walk(&format!("{dir}/{name}"), found);
+            }
+        }
+    }
+}
+
+/// Now, as the manifest writes it: `2026-12-30T00:00:00Z`.
+pub fn utc_now() -> String {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    utc(since.map_or(0, |since| since.as_secs()))
+}
+
+/// The date `seconds` after 1970, in UTC.
+fn utc(seconds: u64) -> String {
+    // Howard Hinnant's `civil_from_days`, for days after 1970. Its year starts in March.
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_based = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_based + 2) / 5 + 1;
+    let month = if march_based < 10 {
+        march_based + 3
+    } else {
+        march_based - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
 }
 
 fn read_mark(root: &Root) -> Result<String, String> {
@@ -201,10 +404,6 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -305,6 +504,18 @@ mod tests {
         assert_eq!(code(init(dir.path())), ErrorCode::Busy);
         drop(held);
         Disk::open(dir.path(), "id").unwrap();
+    }
+
+    #[test]
+    fn dates_are_written_in_utc() {
+        for (seconds, written) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_827_696, "2000-02-29T12:34:56Z"),
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (4_102_444_799, "2099-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(utc(seconds), written);
+        }
     }
 
     #[test]

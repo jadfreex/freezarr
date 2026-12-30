@@ -45,6 +45,12 @@ macro_rules! relative_path {
         #[ts(export)]
         pub struct $name(String);
 
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
         impl TryFrom<String> for $name {
             type Error = InvalidPath;
 
@@ -74,12 +80,6 @@ relative_path!(
     /// Any other path. What it is relative to depends on the field that holds it.
     RelPath
 );
-
-impl RelPath {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 #[cfg(test)]
 mod tests;

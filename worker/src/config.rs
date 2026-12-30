@@ -33,7 +33,6 @@ pub struct Library {
     pub command: Vec<String>,
     /// 0 is no limit. Holds for reading and for writing.
     #[serde(default)]
-    #[allow(dead_code, reason = "for the engine")]
     pub bandwidth_mib_s: u64,
 }
 
@@ -46,7 +45,6 @@ pub struct Archive {
     pub disk_id: String,
     /// What stays free on the disk.
     #[serde(default = "twenty")]
-    #[allow(dead_code, reason = "for the engine")]
     pub min_free_gib: u64,
 }
 

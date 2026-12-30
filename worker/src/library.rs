@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 
 use crate::fsroot::Failure;
 use crate::protocol::agent::{FrameError, Request, Response, read_frame, write_frame};
-use crate::protocol::web::ErrorCode;
+use crate::protocol::web::{ErrorCode, FileInfo};
 use crate::protocol::{ProtocolVersion, RelPath};
 
 pub struct Library {
@@ -61,6 +61,36 @@ impl Library {
             other => return Err(library.unexpected(&other)),
         }
         Ok(library)
+    }
+
+    pub fn list(&mut self, dir: &RelPath) -> Result<Vec<FileInfo>, Failure> {
+        let request = Request::List { dir: dir.clone() };
+        match self.ask(&request, &[])? {
+            Response::List { files } => Ok(files),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// Up to `len` bytes of a file from `offset` on: fewer if it ends before.
+    pub fn read(&mut self, path: &RelPath, offset: u64, len: usize) -> Result<&[u8], Failure> {
+        let request = Request::Read {
+            path: path.clone(),
+            offset,
+            len: len as u64,
+        };
+        match self.ask(&request, &[])? {
+            Response::Read {} if self.body.len() <= len => Ok(&self.body),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// SHA-256 of a file, read from the disk of the library.
+    pub fn hash(&mut self, path: &RelPath) -> Result<String, Failure> {
+        let request = Request::Hash { path: path.clone() };
+        match self.ask(&request, &[])? {
+            Response::Hash { sha256 } => Ok(sha256),
+            other => Err(self.unexpected(&other)),
+        }
     }
 
     pub fn space(&mut self, dir: &RelPath) -> Result<u64, Failure> {

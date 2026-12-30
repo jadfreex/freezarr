@@ -3,17 +3,17 @@
 //!
 //! It has no way to delete a folder together with what it holds.
 
-use std::fs::{File, FileTimes, Metadata, Permissions};
+use std::fs::{File, Metadata, Permissions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, unlinkat};
 use rustix::io::Errno;
 
-use crate::fsroot::{Failure, Renamed, Root, mtime_ns, stat_at};
+use crate::fsroot::{Failure, Renamed, Root, mtime_ns, set_modified, stat_at, system_time};
 use crate::hash::hash_from_disk;
 use crate::protocol::ProtocolVersion;
 use crate::protocol::agent::{
@@ -52,10 +52,6 @@ pub struct Agent {
     /// Dates a file that was already there. Only the tests replace it: they cannot make a file
     /// of another user, which is what the system refuses to date.
     set_date: fn(&File, SystemTime) -> io::Result<()>,
-}
-
-fn set_modified(file: &File, modified: SystemTime) -> io::Result<()> {
-    file.set_times(FileTimes::new().set_modified(modified))
 }
 
 impl Agent {
@@ -354,21 +350,6 @@ fn require_own_file(temporary: &Metadata) -> Result<(), Failure> {
     } else {
         Err(unsupported("the temporary is not a file of its own"))
     }
-}
-
-/// The opposite of [`mtime_ns`].
-fn system_time(mtime_ns: &str) -> Result<SystemTime, Failure> {
-    const SECOND: u128 = 1_000_000_000;
-    let time = mtime_ns.parse::<i128>().ok().and_then(|ns| {
-        let seconds = u64::try_from(ns.unsigned_abs() / SECOND).ok()?;
-        let distance = Duration::new(seconds, (ns.unsigned_abs() % SECOND) as u32);
-        if ns < 0 {
-            UNIX_EPOCH.checked_sub(distance)
-        } else {
-            UNIX_EPOCH.checked_add(distance)
-        }
-    });
-    time.ok_or_else(|| unsupported("mtime_ns is not a time in nanoseconds"))
 }
 
 #[cfg(test)]
@@ -945,16 +926,5 @@ mod tests {
         for bad in ["", "8", "rwx", "10000", "-1"] {
             assert!(octal_mode(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn times_keep_their_nanoseconds_on_both_sides_of_1970() {
-        let second = Duration::from_secs(1);
-        assert_eq!(
-            system_time("-1000000001").unwrap(),
-            UNIX_EPOCH - second - Duration::from_nanos(1)
-        );
-        assert_eq!(system_time("1000000000").unwrap(), UNIX_EPOCH + second);
-        assert!(system_time("now").is_err());
     }
 }
