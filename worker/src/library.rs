@@ -3,6 +3,9 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use crate::fsroot::Failure;
 use crate::protocol::agent::{
@@ -11,9 +14,13 @@ use crate::protocol::agent::{
 use crate::protocol::web::{ErrorCode, FileInfo};
 use crate::protocol::{ProtocolVersion, RelPath};
 
+/// How long the agent has to answer the greeting. Nothing else has a limit: a hash can take
+/// many minutes, and SSH ends a connection that goes silent.
+const GREETING: Duration = Duration::from_secs(30);
+
 pub struct Library {
-    requests: Box<dyn Write>,
-    answers: Box<dyn BufRead>,
+    requests: Box<dyn Write + Send>,
+    answers: Box<dyn BufRead + Send>,
     /// The process that carries the two, when this started it.
     child: Option<Child>,
     /// The bytes of the last answer.
@@ -26,6 +33,10 @@ pub struct Library {
 
 impl Library {
     pub fn spawn(command: &[String]) -> Result<Self, Failure> {
+        Self::spawn_within(command, GREETING)
+    }
+
+    fn spawn_within(command: &[String], greeting: Duration) -> Result<Self, Failure> {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| unsupported("library.command is empty"))?;
@@ -38,27 +49,47 @@ impl Library {
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(unreachable(format!("{program} has no pipes")));
         };
-        Self::connect(input, BufReader::new(output), Some(child))
+        Self::connect(input, BufReader::new(output), Some(child), greeting)
     }
 
     /// Greets the agent on the other side of the two pipes.
-    pub fn connect(
-        requests: impl Write + 'static,
-        answers: impl BufRead + 'static,
+    fn connect(
+        requests: impl Write + Send + 'static,
+        answers: impl BufRead + Send + 'static,
         child: Option<Child>,
+        greeting: Duration,
     ) -> Result<Self, Failure> {
         let mut library = Self {
             requests: Box::new(requests),
             answers: Box::new(answers),
-            child,
+            child: None,
             body: Vec::new(),
             broken: None,
             version: String::new(),
         };
-        let hello = Request::Hello {
-            protocol: ProtocolVersion::CURRENT,
+        // In a thread, so that the wait can end: a key without its forced command gives a
+        // shell, which reads the greeting and never answers it.
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || {
+            let hello = Request::Hello {
+                protocol: ProtocolVersion::CURRENT,
+            };
+            let answer = library.ask(&hello, &[]);
+            let _ = done.send((library, answer));
+        });
+        let Ok((mut library, answer)) = wait.recv_timeout(greeting) else {
+            // The thread may go on reading: something the process started can hold the pipe.
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(unreachable(format!(
+                "no answer to the greeting in {greeting:?}: check that the key of \
+                 library.command has its forced command in authorized_keys"
+            )));
         };
-        match library.ask(&hello, &[])? {
+        library.child = child;
+        match answer? {
             Response::Hello { version, .. } => library.version = version,
             other => return Err(library.unexpected(&other)),
         }
@@ -241,11 +272,13 @@ pub fn in_process(root: &std::path::Path) -> Library {
     std::thread::spawn(move || {
         let _ = agent.serve(&mut BufReader::new(requests_out), &mut answers_in);
     });
-    Library::connect(requests_in, BufReader::new(answers_out), None).unwrap()
+    Library::connect(requests_in, BufReader::new(answers_out), None, GREETING).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     fn rel(path: &str) -> RelPath {
@@ -283,6 +316,21 @@ mod tests {
                 ErrorCode::LibraryUnreachable,
                 "{script}"
             );
+        }
+    }
+
+    #[test]
+    fn a_greeting_that_is_never_answered_is_unreachable() {
+        // The last one leaves a process that holds the pipe once its parent is killed.
+        // The first is a shell that reads what it is sent.
+        for script in ["cat > /dev/null; true", "exec sleep 60", "sleep 8; true"] {
+            let command = ["sh", "-c", script].map(str::to_owned);
+            let started = Instant::now();
+            let connected = Library::spawn_within(&command, Duration::from_millis(200));
+            let failure = connected.err().unwrap();
+            assert_eq!(failure.code, ErrorCode::LibraryUnreachable, "{script}");
+            assert!(failure.message.contains("forced command"), "{failure}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{script}");
         }
     }
 
