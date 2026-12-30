@@ -307,6 +307,19 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_stays_inside_is_not_followed_either() {
+        let (dir, root) = sandbox();
+        symlink("inside", dir.path().join("root/to-file")).unwrap();
+        symlink("a", dir.path().join("root/to-folder")).unwrap();
+        for path in ["to-file", "to-folder"] {
+            let opened = root.open_beneath(path, OFlags::RDONLY);
+            assert_eq!(opened.unwrap_err(), Errno::LOOP, "{path}");
+        }
+        assert_eq!(root.mkdir_all("to-folder/b", Mode::RWXU), Err(Errno::LOOP));
+        assert!(!dir.path().join("root/a/b").exists());
+    }
+
+    #[test]
     fn a_name_that_moves_is_not_a_name() {
         let (_dir, root) = sandbox();
         for path in ["a/..", "a/.", "a/", "..", ".", ""] {
