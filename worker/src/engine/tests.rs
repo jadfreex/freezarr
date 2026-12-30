@@ -18,11 +18,13 @@ use crate::library;
 const MOVIE: &str = "movies/Film (2001)";
 const VIDEO_FILE: &str = "movies/Film (2001)/Film (2001).mkv";
 const SUBTITLE: &str = "movies/Film (2001)/Film (2001).es.srt";
+/// Listed after the subtitle: it is deleted after it.
+const NOTES: &str = "movies/Film (2001)/notes ñ.nfo";
 const MOVIE_FILES: [(&str, &str); 4] = [
     (VIDEO_FILE, "thirty bytes of a short video."),
     (SUBTITLE, "a subtitle"),
     ("movies/Film (2001)/Extras/making 'of' \"it\".mkv", "extra"),
-    ("movies/Film (2001)/notes ñ.nfo", ""),
+    (NOTES, ""),
 ];
 
 /// A library and a marked disk, each in its own temporary folder.
@@ -760,11 +762,12 @@ fn replace(path: &Path) {
 #[test]
 fn nothing_is_deleted_unless_every_file_is_as_it_was_copied() {
     let spoils: [(&str, Spoil); 7] = [
+        // Of the file that is deleted last: the ones before it must not go either.
         ("another size", |w, _| {
-            rewrite(&w.library(SUBTITLE), "a longer subtitle", true);
+            rewrite(&w.library(NOTES), "some notes", true);
         }),
-        ("another date", |w, _| date(&w.library(SUBTITLE), 1)),
-        ("another inode", |w, _| replace(&w.library(SUBTITLE))),
+        ("another date", |w, _| date(&w.library(NOTES), 1)),
+        ("another inode", |w, _| replace(&w.library(NOTES))),
         ("no copy", |w, _| fs::remove_file(w.disk(SUBTITLE)).unwrap()),
         ("a copy of another size", |w, _| {
             rewrite(&w.disk(SUBTITLE), "short", true);
@@ -850,6 +853,10 @@ fn rechecking_compares_the_originals_and_the_copies() {
     recheck(false).unwrap();
     assert_fails(recheck(true), ErrorCode::Changed);
     rewrite(&world.disk(SUBTITLE), "a subtitle", true);
+
+    // Neither is a file that only looks like the one that was copied.
+    replace(&world.library(SUBTITLE));
+    assert_fails(recheck(false), ErrorCode::Changed);
 
     let before = tree(&world.library(""));
     fs::remove_file(world.library(SUBTITLE)).unwrap();
@@ -1234,6 +1241,23 @@ fn a_video_is_one_for_the_manifest_or_for_the_app() {
 }
 
 #[test]
+fn a_library_that_changed_since_the_checks_keeps_the_copy() {
+    // By hand, the user takes a while to answer.
+    let (world, _) = restored();
+    let before = tree(&world.disk(""));
+    let result = world.run(
+        |_| {},
+        |engine| {
+            let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+            fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+            engine.delete(plan)
+        },
+    );
+    assert_fails(result, ErrorCode::Changed);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
 fn reading_the_library_again_finds_what_size_and_date_do_not() {
     for (path, content) in [
         (VIDEO_FILE, "thirty bytes of a short videO."),
@@ -1275,11 +1299,17 @@ fn a_file_on_the_disk_that_is_not_of_the_copy_stays() {
 
 #[test]
 fn a_copy_that_is_not_as_recorded_is_not_deleted() {
-    let (world, task) = restored();
-    rewrite(&world.disk(SUBTITLE), "somebody wrote here", false);
-    let before = tree(&world.disk(""));
-    assert_fails(delete(&world, &task, false), ErrorCode::Changed);
-    assert_eq!(tree(&world.disk("")), before);
+    for change in [
+        |w: &World| rewrite(&w.disk(SUBTITLE), "somebody wrote here", true),
+        |w: &World| date(&w.disk(SUBTITLE), 1),
+    ] {
+        let (world, task) = restored();
+        change(&world);
+        let before = tree(&world.disk(""));
+        assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+        assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+        assert_eq!(tree(&world.disk("")), before);
+    }
 }
 
 #[test]
