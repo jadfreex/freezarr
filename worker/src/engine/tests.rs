@@ -309,6 +309,107 @@ fn archiving_killed_at_any_step_ends_well_when_repeated() {
     );
 }
 
+/// The steps of archiving the movie by hand, and where the first and the last file of the
+/// copy take their names.
+fn archiving_steps() -> (Vec<&'static str>, usize, usize) {
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let record = steps.clone();
+    World::with_movie()
+        .run(
+            move |name| record.borrow_mut().push(name),
+            |engine| engine.archive_by_hand(&unit(MOVIE)),
+        )
+        .unwrap();
+    let steps = steps.take();
+    let first = steps.iter().position(|s| *s == "renamed").unwrap();
+    let last = steps.iter().rposition(|s| *s == "renamed").unwrap();
+    (steps, first, last)
+}
+
+/// Kills the archiving of the movie at its `cut`th step.
+fn cut_copy(cut: usize) -> World {
+    let world = World::with_movie();
+    assert!(killed_at(&world, cut, |engine| engine.archive_by_hand(&unit(MOVIE))));
+    world
+}
+
+#[test]
+fn an_original_that_changes_after_a_cut_copy_does_not_stop_the_next_one() {
+    let (_, first, _) = archiving_steps();
+    // Every step before a file has its name: there is nothing but temporaries to clash with.
+    for cut in 0..first {
+        let world = cut_copy(cut);
+        let left = files(&world.disk(""));
+        assert!(
+            left.keys().all(|name| name.contains(".tmp")),
+            "{cut}: {left:?}"
+        );
+
+        // Of the same size and of another.
+        rewrite(&world.library(SUBTITLE), "a SUBTITLE", false);
+        rewrite(
+            &world.library(VIDEO_FILE),
+            "a longer video than the one before",
+            false,
+        );
+        world.archive().unwrap();
+        assert_archived(&world);
+    }
+}
+
+#[test]
+fn a_change_after_a_cut_between_the_names_and_the_manifest_is_left_to_the_user() {
+    let (_, _, last) = archiving_steps();
+    let world = cut_copy(last);
+    assert!(!world.disk(MOVIE).join(MANIFEST).exists());
+    rewrite(&world.library(SUBTITLE), "a SUBTITLE", false);
+    let before = tree(&world.disk(""));
+    // It may be something of somebody else, or an only copy that lost its manifest.
+    assert_fails(world.archive(), ErrorCode::Conflict);
+    assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn a_complete_temporary_is_verified_again_and_not_sent_again() {
+    let (steps, _, _) = archiving_steps();
+    let all_copied = steps.iter().position(|s| *s == "copied").unwrap();
+    let world = cut_copy(all_copied);
+    assert_eq!(count(&world, "block"), 0);
+    assert_archived(&world);
+
+    // It is read again: one that no longer holds the file is sent again.
+    let world = cut_copy(all_copied);
+    let spoiled = world.disk(&temporary(0, VIDEO_FILE));
+    rewrite(&spoiled, "thirty bytes of a short videO.", true);
+    let blocks = MOVIE_FILES[0].1.len().div_ceil(4);
+    assert_eq!(count(&world, "block"), blocks);
+    assert_archived(&world);
+}
+
+#[test]
+fn what_shows_up_under_a_name_during_the_copy_is_not_written_over() {
+    for (content, expected) in [
+        ("a SUBTITLE", Err(ErrorCode::Conflict)),
+        ("a subtitle", Ok(())),
+    ] {
+        let world = World::with_movie();
+        let path = world.disk(SUBTITLE);
+        let show_up = move |name| {
+            if name == "copied" {
+                fs::write(&path, content).unwrap();
+            }
+        };
+        let result = world.run(show_up, |engine| engine.archive_by_hand(&unit(MOVIE)));
+        assert_eq!(result.map(drop).map_err(|e| e.code), expected, "{content}");
+        assert_eq!(fs::read_to_string(world.disk(SUBTITLE)).unwrap(), content);
+        assert_eq!(world.disk(MOVIE).join(MANIFEST).exists(), expected.is_ok());
+        if expected.is_ok() {
+            assert_archived(&world);
+        }
+    }
+}
+
 #[test]
 fn a_copy_cut_in_half_goes_on_from_where_it_was() {
     let prepare = || {
@@ -385,6 +486,14 @@ fn what_changes_in_the_library_during_the_copy_is_noticed() {
         let result = world.run(change, |engine| engine.archive_by_hand(&unit(MOVIE)));
         assert_fails(result, ErrorCode::Changed);
         assert!(!world.disk(MOVIE).join(MANIFEST).exists(), "{touched}");
+        // No file has its name: the next copy finds nothing in its way.
+        let left = files(&world.disk(""));
+        assert!(
+            left.keys().all(|name| name.contains(".tmp")),
+            "{touched}: {left:?}"
+        );
+        world.archive().unwrap();
+        assert!(!tree(&world.disk("")).keys().any(|n| n.contains(".tmp")));
     }
 }
 

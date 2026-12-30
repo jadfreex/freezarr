@@ -243,3 +243,52 @@ fn a_killed_copy_is_continued_and_one_command_runs_at_a_time() {
     assert_eq!(fs::read(install.disk(big)).unwrap(), content);
     install.ok(&["verify", "movies/Big (2001)"]);
 }
+
+#[test]
+fn a_killed_copy_goes_through_after_a_file_it_had_copied_changed() {
+    let mut install = Install::local();
+    let movie = "movies/Big (2001)";
+    // Copied before the video: its name comes first.
+    let subtitle = format!("{movie}/a.srt");
+    install.put(&subtitle, b"the first subtitle");
+    // Just over one block: another test copies 20 MiB beside it, and the tmpfs may be small.
+    install.put(&format!("{movie}/big.mkv"), &vec![7; 9 << 20]);
+    install.configure(&install.disk_id.clone(), 1);
+    let mut copying = install
+        .command(&["archive", movie])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let folder = install.disk(movie);
+    let under_way = || {
+        fs::read_dir(&folder).is_ok_and(|entries| {
+            entries
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .any(|len| len >= 8 << 20)
+        })
+    };
+    let started = Instant::now();
+    while !under_way() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "nothing copied"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    copying.kill().unwrap();
+    copying.wait().unwrap();
+    assert!(!install.disk(&subtitle).exists());
+
+    // Bazarr replaces it before the copy is tried again.
+    install.put(&subtitle, b"a better subtitle, and longer");
+    install.configure(&install.disk_id.clone(), 0);
+    install.ok(&["archive", movie]);
+    assert_eq!(
+        fs::read(install.disk(&subtitle)).unwrap(),
+        b"a better subtitle, and longer"
+    );
+    install.ok(&["verify", movie]);
+}

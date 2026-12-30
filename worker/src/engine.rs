@@ -225,14 +225,17 @@ impl<'a> Engine<'a> {
         let free = self.disk.free_bytes()?;
         require_space("the disk", free, missing, self.settings.disk_reserve)?;
 
+        // Every file is copied and verified under a temporary name first.
         let mut copied = Vec::new();
         let mut records = Vec::new();
+        let mut staged = Vec::new();
         for (file, path, temp, resume) in &planned {
             self.disk.check()?;
             eprintln!("copying {} ({})", shown(path), gb(file.size));
-            let sha256 = self
-                .copy_file(unit, path, temp, file, *resume)
+            let (sha256, in_temporary) = self
+                .stage(unit, path, temp, file, *resume)
                 .map_err(|e| e.at(path))?;
+            staged.push(in_temporary);
             records.push(ManifestFile {
                 path: file.path.clone(),
                 size: file.size,
@@ -249,6 +252,13 @@ impl<'a> Engine<'a> {
 
         if !same_files(&library_files(self.library, unit)?, &files) {
             return Err(changed("the unit changed while it was being copied"));
+        }
+        // Only now, with all of them verified, does any file take its name: a copy that is cut
+        // or given up before this leaves temporaries alone, which the next one makes again.
+        for ((file, path, temp, _), in_temporary) in planned.iter().zip(staged) {
+            self.disk.check()?;
+            self.name(path, temp, file, in_temporary)
+                .map_err(|e| e.at(path))?;
         }
         let manifest = Manifest {
             schema: SchemaVersion::CURRENT,
@@ -290,22 +300,23 @@ impl<'a> Engine<'a> {
         Ok(size - kept)
     }
 
-    /// Copies one file from the library to its final name on the disk.
-    fn copy_file(
+    /// Copies one file from the library to a temporary next to its place on
+    /// the disk, verified and with the permissions and the date it will have. `false` if the
+    /// disk already has it under its name, from an earlier attempt or copy.
+    fn stage(
         &mut self,
         unit: &UnitPath,
         path: &str,
         temp: &str,
         file: &FileInfo,
         resume: bool,
-    ) -> Result<String, Failure> {
+    ) -> Result<(String, bool), Failure> {
         let source = rel(path)?;
         let modified = system_time(&file.mtime_ns)?;
-        // From an earlier attempt or an earlier copy.
         if self.disk.metadata(path)?.is_some() {
-            let sha256 = self.reuse(&source, path, file.size, modified)?;
+            let sha256 = self.same_content(&source, path, file.size)?;
             self.disk.remove_file(temp)?;
-            return Ok(sha256);
+            return Ok((sha256, false));
         }
         if let Some((folder, _)) = path.rsplit_once('/') {
             self.disk.mkdir(folder)?;
@@ -343,12 +354,29 @@ impl<'a> Engine<'a> {
         set_modified(&temporary, modified)?;
         temporary.sync_all()?;
         self.step("dated");
-        if self.disk.rename_noreplace(temp, path)? == Renamed::Taken {
-            self.reuse(&source, path, file.size, modified)?;
+        Ok((sha256, true))
+    }
+
+    /// Gives a verified file its name. One that was already there takes the
+    /// date of the original.
+    fn name(
+        &mut self,
+        path: &str,
+        temp: &str,
+        file: &FileInfo,
+        in_temporary: bool,
+    ) -> Result<(), Failure> {
+        let modified = system_time(&file.mtime_ns)?;
+        if !in_temporary {
+            self.date(path, modified)?;
+        } else if self.disk.rename_noreplace(temp, path)? == Renamed::Taken {
+            // It showed up while the other files were being copied.
+            self.same_content(&rel(path)?, path, file.size)?;
+            self.date(path, modified)?;
             self.disk.remove_file(temp)?;
         }
         self.step("renamed");
-        Ok(sha256)
+        Ok(())
     }
 
     /// Reads a file of the library into a temporary of the disk and returns the SHA-256 of what
@@ -400,15 +428,9 @@ impl<'a> Engine<'a> {
         Ok(hex(&hash.finalize()))
     }
 
-    /// Something already has the name of the copy. With the same content it is used and takes
-    /// the date of the original; with anything else it stays as it is.
-    fn reuse(
-        &mut self,
-        source: &RelPath,
-        path: &str,
-        size: u64,
-        modified: SystemTime,
-    ) -> Result<String, Failure> {
+    /// Something already has the name of the copy. With the same content it is used; with
+    /// anything else it stays as it is.
+    fn same_content(&mut self, source: &RelPath, path: &str, size: u64) -> Result<String, Failure> {
         let taken = || conflict("something else is already on the disk under this name");
         let there = self.disk.metadata(path)?.ok_or_else(taken)?;
         if !there.is_file() || there.len() != size {
@@ -418,6 +440,13 @@ impl<'a> Engine<'a> {
         if sha256 != self.library.hash(source)? {
             return Err(taken());
         }
+        Ok(sha256)
+    }
+
+    /// Gives a file of the disk the date of the original, and its folder the time to hold it.
+    fn date(&mut self, path: &str, modified: SystemTime) -> Result<(), Failure> {
+        let there = self.disk.metadata(path)?;
+        let there = there.ok_or_else(|| changed("it is gone from the disk"))?;
         if there.modified()? != modified {
             let file = self.disk.open_file(path)?;
             set_modified(&file, modified)?;
@@ -425,7 +454,7 @@ impl<'a> Engine<'a> {
         }
         // It may come from an attempt that died before the folder reached the disk.
         self.disk.sync_parent(path)?;
-        Ok(sha256)
+        Ok(())
     }
 
     /// Whether originals and copies are still as they were copied, before the originals are
