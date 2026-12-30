@@ -1,0 +1,31 @@
+{
+  "protocol": 1,
+  "task": {
+    "kind": "archive_copy",
+    "id": 2,
+    "job_id": 1,
+    "units": [
+      {
+        "unit": "tv/Serie (2001)/Season 02",
+        "meta": {
+          "kind": "season",
+          "title": "Serie",
+          "year": 2001,
+          "season": 2,
+          "ids": { "tvdb": 1, "tmdb": null, "imdb": null }
+        },
+        "tracked": ["Serie - S02E01.mkv"],
+        "files": [
+          {
+            "path": "Serie - S02E01.mkv",
+            "size": 1048576,
+            "mtime_ns": "1700000000123456789",
+            "ino": "9007199254740993",
+            "nlink": 2,
+            "sha256": null
+          }
+        ]
+      }
+    ]
+  }
+}

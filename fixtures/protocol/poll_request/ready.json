@@ -1,0 +1,6 @@
+{
+  "protocol": 1,
+  "version": "0.1.0",
+  "disk": { "state": "ready", "id": "disk-1", "free_bytes": 500000000000, "total_bytes": 2000000000000 },
+  "busy": null
+}

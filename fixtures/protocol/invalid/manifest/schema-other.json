@@ -1,0 +1,13 @@
+{
+  "schema": 2,
+  "status": "released",
+  "unit": "movies/Título (2001)",
+  "kind": "movie",
+  "title": "Título",
+  "year": 2001,
+  "season": null,
+  "ids": { "tvdb": null, "tmdb": 1, "imdb": null },
+  "archived_at": "2026-12-30T00:00:00Z",
+  "files": [],
+  "monitoring": null
+}

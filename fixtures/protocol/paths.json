@@ -1,0 +1,26 @@
+{
+  "valid": [
+    "movies/Título (2001)",
+    "tv/Serie (2001)/Season 02",
+    "a",
+    "...",
+    ".freezarr.json",
+    "a b/c'd\"e",
+    "line\nbreak"
+  ],
+  "invalid": [
+    "",
+    "/",
+    "/srv/media",
+    "a/",
+    "a//b",
+    ".",
+    "..",
+    "./a",
+    "a/.",
+    "../a",
+    "a/../b",
+    "a/..",
+    "a\u0000b"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "status": "ok",
+  "output": {
+    "kind": "list_archives",
+    "manifests": [
+      {
+        "schema": 1,
+        "status": "released",
+        "unit": "movies/Título (2001)",
+        "kind": "movie",
+        "title": "Título",
+        "year": 2001,
+        "season": null,
+        "ids": { "tvdb": null, "tmdb": 1, "imdb": "tt0000001" },
+        "archived_at": "2026-12-30T00:00:00Z",
+        "files": [
+          {
+            "path": "Título (2001).mkv",
+            "size": 4194304,
+            "mtime_ns": "1700000000123456789",
+            "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            "tracked": true
+          }
+        ],
+        "monitoring": { "unit": true, "episodes": [] }
+      }
+    ]
+  }
+}

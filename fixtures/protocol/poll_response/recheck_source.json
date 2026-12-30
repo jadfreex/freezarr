@@ -1,0 +1,24 @@
+{
+  "protocol": 1,
+  "task": {
+    "kind": "recheck_source",
+    "id": 3,
+    "job_id": 1,
+    "units": [
+      {
+        "unit": "tv/Serie (2001)/Season 02",
+        "files": [
+          {
+            "path": "Serie - S02E01.mkv",
+            "size": 1048576,
+            "mtime_ns": "1700000000123456789",
+            "ino": "9007199254740993",
+            "nlink": 1,
+            "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+          }
+        ]
+      }
+    ],
+    "rehash": false
+  }
+}
