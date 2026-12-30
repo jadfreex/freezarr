@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::fs::{File, Permissions};
+use std::fs::{File, Metadata, Permissions};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -55,6 +55,23 @@ impl DeletePlan {
     pub fn is_done(&self) -> bool {
         self.manifest.is_none()
     }
+}
+
+/// What an earlier copy of a unit leaves for the next one.
+#[derive(Default)]
+struct Earlier {
+    /// Records of files the library no longer has: they stay in the copy.
+    gone: Vec<ManifestFile>,
+    /// Records of files that are not videos: another content under their name replaces them.
+    replaceable: Vec<ManifestFile>,
+}
+
+/// What a copy does with one file of the library.
+enum Action {
+    /// The disk has it under its name already, with this SHA-256.
+    Keep(String),
+    /// It is copied, with a record in place of the file under its name, which that describes.
+    Copy(Option<ManifestFile>),
 }
 
 /// What `archive` by hand takes for a video, in lower or upper case.
@@ -197,20 +214,11 @@ impl<'a> Engine<'a> {
                 "the unit holds a file named {MANIFEST}, which is taken by the manifest"
             )));
         }
-        // A video that the copy has and the library no longer does would be left out of the new
-        // manifest, and with it the way to bring it back: the original may be half cleaned.
-        if let Some(previous) = &previous {
-            let lost = previous
-                .files
-                .iter()
-                .find(|old| old.tracked && !files.iter().any(|f| f.path == old.path));
-            if let Some(lost) = lost {
-                return Err(conflict(format!(
-                    "the copy has the video {} and the library no longer does",
-                    lost.path.as_str()
-                )));
-            }
-        }
+        // Before anything is copied.
+        let earlier = match &previous {
+            Some(previous) => self.earlier(previous, &files, tracked)?,
+            None => Earlier::default(),
+        };
 
         // Each file with its path, the same on both sides, its temporary, and whether what the
         // temporary holds may be kept.
@@ -228,25 +236,39 @@ impl<'a> Engine<'a> {
         self.disk.remove_temporaries(unit.as_str(), &keep)?;
         self.step("prepared");
 
+        let mut actions = Vec::new();
         let mut missing = 0_u64;
         for (file, path, temp, resume) in &planned {
-            let rest = self.still_to_copy(path, temp, file.size, *resume)?;
-            missing = missing.saturating_add(rest);
+            let replaceable = earlier.replaceable.iter().find(|r| r.path == file.path);
+            let action = self
+                .action(path, file, replaceable)
+                .map_err(|e| e.at(path))?;
+            if let Action::Copy(_) = action {
+                // Whole, also in place of another: that one stays until all are copied.
+                let rest = self.not_in_temporary(temp, file.size, *resume)?;
+                missing = missing.saturating_add(rest);
+            }
+            actions.push(action);
         }
         let free = self.disk.free_bytes()?;
         require_space("the disk", free, missing, self.settings.disk_reserve)?;
 
         // Every file is copied and verified under a temporary name first.
         let mut copied = Vec::new();
-        let mut records = Vec::new();
-        let mut staged = Vec::new();
-        for (file, path, temp, resume) in &planned {
+        let mut records = earlier.gone;
+        for ((file, path, temp, resume), action) in planned.iter().zip(&actions) {
             self.disk.check()?;
-            eprintln!("copying {} ({})", shown(path), gb(file.size));
-            let (sha256, in_temporary) = self
-                .stage(unit, path, temp, file, *resume)
-                .map_err(|e| e.at(path))?;
-            staged.push(in_temporary);
+            let sha256 = match action {
+                Action::Keep(sha256) => {
+                    self.disk.remove_file(temp)?;
+                    sha256.clone()
+                }
+                Action::Copy(_) => {
+                    eprintln!("copying {} ({})", shown(path), gb(file.size));
+                    self.stage(unit, path, temp, file, *resume)
+                        .map_err(|e| e.at(path))?
+                }
+            };
             records.push(ManifestFile {
                 path: file.path.clone(),
                 size: file.size,
@@ -266,11 +288,12 @@ impl<'a> Engine<'a> {
         }
         // Only now, with all of them verified, does any file take its name: a copy that is cut
         // or given up before this leaves temporaries alone, which the next one makes again.
-        for ((file, path, temp, _), in_temporary) in planned.iter().zip(staged) {
+        for ((file, path, temp, _), action) in planned.iter().zip(&actions) {
             self.disk.check()?;
-            self.name(path, temp, file, in_temporary)
+            self.name(path, temp, file, action)
                 .map_err(|e| e.at(path))?;
         }
+        records.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         let manifest = Manifest {
             schema: SchemaVersion::CURRENT,
             status: ManifestStatus::Verified,
@@ -293,18 +316,82 @@ impl<'a> Engine<'a> {
         Ok(copied)
     }
 
-    /// Bytes of one file that are not on the disk yet.
-    fn still_to_copy(
-        &self,
-        path: &str,
-        temp: &str,
-        size: u64,
-        resume: bool,
-    ) -> Result<u64, Failure> {
-        let there = self.disk.metadata(path)?;
-        if there.is_some_and(|m| m.is_file() && m.len() == size) {
-            return Ok(0);
+    /// What an earlier copy asks of the next one. Its videos are still in the library
+    /// as they were. A file that is no longer there is never deleted from the copy.
+    fn earlier(
+        &mut self,
+        previous: &Manifest,
+        files: &[FileInfo],
+        tracked: &dyn Fn(&RelPath) -> bool,
+    ) -> Result<Earlier, Failure> {
+        let is_video = |record: &ManifestFile| record.tracked || tracked(&record.path);
+        // With no known video, every file counts as one.
+        let any_video = previous.files.iter().any(is_video);
+        let mut earlier = Earlier::default();
+        for record in &previous.files {
+            let path = format!("{}/{}", previous.unit.as_str(), record.path.as_str());
+            let video = !any_video || is_video(record);
+            match files.iter().find(|f| f.path == record.path) {
+                Some(now) if video => {
+                    // Another size is enough; with another date only, the content tells.
+                    if now.size != record.size
+                        || (now.mtime_ns != record.mtime_ns
+                            && self.library.hash(&rel(&path)?)? != record.sha256)
+                    {
+                        let other = "the copy has another video under this name than the library";
+                        return Err(conflict(other).at(&path));
+                    }
+                }
+                Some(_) => earlier.replaceable.push(record.clone()),
+                None if video => {
+                    return Err(conflict(format!(
+                        "the copy has the video {} and the library no longer does",
+                        record.path.as_str()
+                    )));
+                }
+                // It goes on in the new manifest as it was.
+                None => {
+                    let there = self.disk.metadata(&path)?;
+                    if !there.is_some_and(|m| matches_record(&m, record)) {
+                        let why = "the library no longer has it, and the disk does not have it \
+                                   as it was copied";
+                        return Err(conflict(why).at(&path));
+                    }
+                    earlier.gone.push(record.clone());
+                }
+            }
         }
+        Ok(earlier)
+    }
+
+    /// What to do with a file of the library whose name may be taken on the disk: the same content
+    /// is used as it is. `replaceable` is its record, if an earlier copy has it and it is
+    /// not a video: with another content, it is copied over what is still as recorded.
+    fn action(
+        &mut self,
+        path: &str,
+        file: &FileInfo,
+        replaceable: Option<&ManifestFile>,
+    ) -> Result<Action, Failure> {
+        if self.disk.metadata(path)?.is_none() {
+            return Ok(Action::Copy(None));
+        }
+        let taken = match self.same_content(&rel(path)?, path, file.size) {
+            Ok(sha256) => return Ok(Action::Keep(sha256)),
+            Err(e) if e.code == ErrorCode::Conflict => e,
+            Err(e) => return Err(e),
+        };
+        let there = self.disk.metadata(path)?;
+        match replaceable {
+            Some(old) if there.is_some_and(|m| matches_record(&m, old)) => {
+                Ok(Action::Copy(Some(old.clone())))
+            }
+            _ => Err(taken),
+        }
+    }
+
+    /// Bytes of a file to be copied that its temporary does not hold.
+    fn not_in_temporary(&self, temp: &str, size: u64, resume: bool) -> Result<u64, Failure> {
         let kept = match self.disk.metadata(temp)? {
             Some(m) if resume && m.is_file() && m.len() <= size => m.len(),
             _ => 0,
@@ -313,8 +400,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Copies one file from the library to a temporary next to its place on
-    /// the disk, verified and with the permissions and the date it will have. `false` if the
-    /// disk already has it under its name, from an earlier attempt or copy.
+    /// the disk, verified and with the permissions and the date it will have.
     fn stage(
         &mut self,
         unit: &UnitPath,
@@ -322,14 +408,9 @@ impl<'a> Engine<'a> {
         temp: &str,
         file: &FileInfo,
         resume: bool,
-    ) -> Result<(String, bool), Failure> {
+    ) -> Result<String, Failure> {
         let source = rel(path)?;
         let modified = system_time(&file.mtime_ns)?;
-        if self.disk.metadata(path)?.is_some() {
-            let sha256 = self.same_content(&source, path, file.size)?;
-            self.disk.remove_file(temp)?;
-            return Ok((sha256, false));
-        }
         if let Some((folder, _)) = path.rsplit_once('/') {
             self.disk.mkdir(folder)?;
         }
@@ -366,7 +447,7 @@ impl<'a> Engine<'a> {
         set_modified(&temporary, modified)?;
         temporary.sync_all()?;
         self.step("dated");
-        Ok((sha256, true))
+        Ok(sha256)
     }
 
     /// Gives a verified file its name. One that was already there takes the
@@ -376,17 +457,29 @@ impl<'a> Engine<'a> {
         path: &str,
         temp: &str,
         file: &FileInfo,
-        in_temporary: bool,
+        action: &Action,
     ) -> Result<(), Failure> {
         let modified = system_time(&file.mtime_ns)?;
-        if !in_temporary {
-            self.date(path, modified)?;
-        } else if self.disk.rename_noreplace(temp, path)? == Renamed::Taken {
-            // It showed up while the other files were being copied.
+        if let Action::Copy(old) = action {
+            // The one it replaces goes only now, and only if it is still the recorded one.
+            if let Some(old) = old
+                && self
+                    .disk
+                    .metadata(path)?
+                    .is_some_and(|m| matches_record(&m, old))
+            {
+                self.disk.remove_file(path)?;
+                self.step("removed old");
+            }
+            if self.disk.rename_noreplace(temp, path)? == Renamed::Done {
+                self.step("renamed");
+                return Ok(());
+            }
+            // Something is there: it showed up while the files were being copied.
             self.same_content(&rel(path)?, path, file.size)?;
-            self.date(path, modified)?;
             self.disk.remove_file(temp)?;
         }
+        self.date(path, modified)?;
         self.step("renamed");
         Ok(())
     }
@@ -964,9 +1057,7 @@ impl<'a> Engine<'a> {
             let Some(copy) = self.disk.metadata(&path)? else {
                 continue;
             };
-            if !copy.is_file()
-                || (copy.len(), mtime_ns(&copy)) != (record.size, record.mtime_ns.clone())
-            {
+            if !matches_record(&copy, record) {
                 return Err(changed("the copy on the disk is not as recorded").at(&path));
             }
             plan.delete.push(record.clone());
@@ -1018,6 +1109,11 @@ impl<'a> Engine<'a> {
     fn blame_disk<T>(&self, result: Result<T, Failure>) -> Result<T, Failure> {
         result.map_err(|e| self.disk.check().err().unwrap_or(e))
     }
+}
+
+/// Whether a file of the disk has the size and the date of its record.
+fn matches_record(there: &Metadata, record: &ManifestFile) -> bool {
+    there.is_file() && (there.len(), mtime_ns(there)) == (record.size, record.mtime_ns.clone())
 }
 
 /// The videos of the unit have to be gone, deleted by whoever manages them.
