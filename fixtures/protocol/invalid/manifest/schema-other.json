@@ -1,6 +1,7 @@
 {
   "schema": 2,
   "status": "released",
+  "release_started": true,
   "unit": "movies/Título (2001)",
   "kind": "movie",
   "title": "Título",

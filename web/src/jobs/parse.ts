@@ -158,6 +158,7 @@ const unitFiles = list(
 const manifest = object<Manifest>({
   schema: version("schema", SCHEMA),
   status: oneOf<ManifestStatus>({ verified: true, released: true }),
+  release_started: flag,
   unit: path,
   kind: oneOf<UnitKind>({ movie: true, season: true }),
   title: text,

@@ -168,11 +168,22 @@ impl<'a> Engine<'a> {
     ) -> Result<Vec<FileInfo>, Failure> {
         self.disk.check()?;
         let previous = self.disk.manifest(unit)?;
-        if matches!(&previous, Some(m) if m.status == ManifestStatus::Released) {
-            return Err(conflict(format!(
-                "{} is already archived: bring it back first",
-                unit.as_str()
-            )));
+        match &previous {
+            Some(m) if m.status == ManifestStatus::Released => {
+                return Err(conflict(format!(
+                    "{} is already archived: bring it back first",
+                    unit.as_str()
+                )));
+            }
+            // The copy may hold the only one of a file that the cleaning deleted.
+            Some(m) if m.release_started => {
+                return Err(conflict(format!(
+                    "the deletion of the original of {} already started: finish it with \
+                     clean-source, or discard the copy if its videos came back as they were",
+                    unit.as_str()
+                )));
+            }
+            _ => {}
         }
         self.step("checked");
 
@@ -263,6 +274,7 @@ impl<'a> Engine<'a> {
         let manifest = Manifest {
             schema: SchemaVersion::CURRENT,
             status: ManifestStatus::Verified,
+            release_started: false,
             unit: unit.clone(),
             kind: meta.kind,
             title: meta.title.clone(),
@@ -639,11 +651,13 @@ impl<'a> Engine<'a> {
             ..
         } = plan;
         let temp = temporary(job, &format!("{}/{MANIFEST}", unit.as_str()));
+        // On the disk before anything is deleted, also by hand, where there is no monitoring.
+        manifest.release_started = true;
         if monitoring.is_some() {
             manifest.monitoring = monitoring;
-            self.disk.check()?;
-            self.disk.write_manifest(&manifest, &temp, true)?;
         }
+        self.disk.check()?;
+        self.disk.write_manifest(&manifest, &temp, true)?;
         self.step("noted");
 
         for file in &delete {

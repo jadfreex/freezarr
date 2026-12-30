@@ -160,6 +160,12 @@ fn killed_at<T>(world: &World, cut: usize, work: impl FnOnce(&mut Engine) -> T) 
     catch_unwind(AssertUnwindSafe(|| world.run(hook, work))).is_err()
 }
 
+/// Runs `work` and kills it the first time it goes through `step`.
+fn killed_on<T>(world: &World, step: &'static str, work: impl FnOnce(&mut Engine) -> T) -> bool {
+    let hook = move |name| assert!(name != step, "killed here");
+    catch_unwind(AssertUnwindSafe(|| world.run(hook, work))).is_err()
+}
+
 /// Kills `work` at every step it goes through, one world at a time, runs it again and lets
 /// `check` look at what is left. `prepare` also returns the task, if `work` takes one.
 fn cut_everywhere<T>(
@@ -1002,6 +1008,51 @@ fn cleaning_killed_at_any_step_ends_well_when_repeated() {
             assert!(!tree(&world.disk("")).keys().any(|n| n.contains(".tmp")));
         },
     );
+}
+
+/// Cleans the original, as the web asks for it or as it is done by hand.
+fn clean_either(engine: &mut Engine, task: &CleanUnit, by_hand: bool) -> Result<(), Failure> {
+    if by_hand {
+        let plan = engine.plan_clean_by_hand(&task.unit)?;
+        engine.clean(0, plan, None).map(drop)
+    } else {
+        engine.clean_source(3, std::slice::from_ref(task)).map(drop)
+    }
+}
+
+#[test]
+fn a_copy_is_not_taken_again_once_the_cleaning_started() {
+    for by_hand in [false, true] {
+        // Right after saying so, and after the first file is gone.
+        for step in ["noted", "removed"] {
+            let (world, task) = released_by_the_app();
+            assert!(!world.manifest().release_started);
+            assert!(killed_on(&world, step, |engine| clean_either(
+                engine, &task, by_hand
+            )));
+            assert!(world.manifest().release_started, "{by_hand} {step}");
+            assert_eq!(world.manifest().status, ManifestStatus::Verified);
+
+            // The videos come back as they were: nothing else tells that anything happened.
+            world.put(VIDEO_FILE, MOVIE_FILES[0].1);
+            world.put(EXTRA, "extra");
+            let before = tree(&world.disk(""));
+            let message = assert_fails(world.archive(), ErrorCode::Conflict);
+            assert!(message.contains("already started"), "{message}");
+            assert_eq!(tree(&world.disk("")), before);
+            assert!(world.disk(SUBTITLE).exists());
+        }
+
+        // It is said even when the app left nothing to delete.
+        let world = World::new();
+        world.put(VIDEO_FILE, MOVIE_FILES[0].1);
+        let task = clean_task(&world, MOVIE);
+        fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+        assert!(killed_on(&world, "noted", |engine| clean_either(
+            engine, &task, by_hand
+        )));
+        assert!(world.manifest().release_started, "{by_hand}");
+    }
 }
 
 #[test]
