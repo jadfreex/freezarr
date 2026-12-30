@@ -5,7 +5,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
 use crate::fsroot::Failure;
-use crate::protocol::agent::{FrameError, Request, Response, read_frame, write_frame};
+use crate::protocol::agent::{
+    FrameError, RemoveOutcome, Request, Response, RmdirOutcome, read_frame, write_frame,
+};
 use crate::protocol::web::{ErrorCode, FileInfo};
 use crate::protocol::{ProtocolVersion, RelPath};
 
@@ -89,6 +91,28 @@ impl Library {
         let request = Request::Hash { path: path.clone() };
         match self.ask(&request, &[])? {
             Response::Hash { sha256 } => Ok(sha256),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// Deletes a file only if it is still as listed.
+    pub fn remove(&mut self, path: &RelPath, listed: &FileInfo) -> Result<RemoveOutcome, Failure> {
+        let request = Request::Remove {
+            path: path.clone(),
+            size: listed.size,
+            mtime_ns: listed.mtime_ns.clone(),
+            ino: listed.ino.clone(),
+        };
+        match self.ask(&request, &[])? {
+            Response::Remove { outcome } => Ok(outcome),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    pub fn rmdir_empty(&mut self, dir: &RelPath) -> Result<RmdirOutcome, Failure> {
+        let request = Request::RmdirEmpty { dir: dir.clone() };
+        match self.ask(&request, &[])? {
+            Response::RmdirEmpty { outcome } => Ok(outcome),
             other => Err(self.unexpected(&other)),
         }
     }

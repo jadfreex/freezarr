@@ -1,5 +1,6 @@
 //! What the commands used by hand do and print.
 
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 use crate::archive::{self, Disk};
@@ -88,6 +89,65 @@ pub fn archive(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
     println!(
         "Copied and verified: {}. Nothing was deleted.",
         total(&copied)
+    );
+    Ok(())
+}
+
+pub fn clean_source(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
+    require_terminal()?;
+    let config = config::load(config)?;
+    let disk = ready_disk(&config)?;
+    let mut library = Library::spawn(&config.library.command)?;
+    let mut engine = Engine::new(&disk, &mut library, Settings::new(&config));
+    let plan = engine.plan_clean_by_hand(unit)?;
+
+    if plan.delete.is_empty() {
+        println!("The library has no file of the copy left to delete.");
+    } else {
+        println!("These files will be deleted from the library:");
+        for file in &plan.delete {
+            let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+            println!("{:>10}  {}", gb(file.size), shown(&path));
+        }
+        println!("{}", total(&plan.delete));
+    }
+    if !plan.stay.is_empty() {
+        println!("These stay, because they are not in the copy:");
+        for path in &plan.stay {
+            println!("  {}", shown(path.as_str()));
+        }
+    }
+    println!("After this the copy on the disk is the only one. An archive is not a backup.");
+    confirm(unit)?;
+
+    let left = engine.clean(0, plan, None)?;
+    println!("Released.");
+    for path in left {
+        println!("Left in the library: {}", shown(path.as_str()));
+    }
+    Ok(())
+}
+
+/// What deletes asks for the name of the unit at a terminal. No option skips it.
+fn require_terminal() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "this deletes files and asks to be confirmed: run it at a terminal"
+    );
+    Ok(())
+}
+
+fn confirm(unit: &UnitPath) -> anyhow::Result<()> {
+    print!(
+        "To confirm, type the name of the unit, {}\n> ",
+        shown(unit.as_str())
+    );
+    io::stdout().flush()?;
+    let mut typed = String::new();
+    io::stdin().read_line(&mut typed)?;
+    anyhow::ensure!(
+        typed.strip_suffix('\n') == Some(unit.as_str()),
+        "that is not its name: nothing was deleted"
     );
     Ok(())
 }

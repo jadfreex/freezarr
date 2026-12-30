@@ -158,26 +158,30 @@ fn killed_at<T>(world: &World, cut: usize, work: impl FnOnce(&mut Engine) -> T) 
 }
 
 /// Kills `work` at every step it goes through, one world at a time, runs it again and lets
-/// `check` look at what is left.
-fn cut_everywhere(
-    prepare: impl Fn() -> World,
-    work: impl Fn(&mut Engine) -> Result<(), Failure>,
+/// `check` look at what is left. `prepare` also returns the task, if `work` takes one.
+fn cut_everywhere<T>(
+    prepare: impl Fn() -> (World, T),
+    work: impl Fn(&mut Engine, &T) -> Result<(), Failure>,
     check: impl Fn(&World),
 ) {
     let steps = Rc::new(RefCell::new(Vec::new()));
-    let world = prepare();
+    let (world, task) = prepare();
     let record = steps.clone();
     world
-        .run(move |name| record.borrow_mut().push(name), &work)
+        .run(
+            move |name| record.borrow_mut().push(name),
+            |engine| work(engine, &task),
+        )
         .unwrap();
     check(&world);
     let steps = steps.take();
     assert!(!steps.is_empty());
     for (cut, step) in steps.iter().enumerate() {
-        let world = prepare();
-        assert!(killed_at(&world, cut, &work), "step {cut}, {step}");
+        let (world, task) = prepare();
+        let killed = killed_at(&world, cut, |engine| work(engine, &task));
+        assert!(killed, "step {cut}, {step}");
         world
-            .run(|_| {}, &work)
+            .run(|_| {}, |engine| work(engine, &task))
             .unwrap_or_else(|e| panic!("after step {cut}, {step}: {e}"));
         check(&world);
     }
@@ -291,8 +295,8 @@ fn a_task_says_what_is_a_video_and_what_the_unit_is() {
 #[test]
 fn archiving_killed_at_any_step_ends_well_when_repeated() {
     cut_everywhere(
-        World::with_movie,
-        |engine| engine.archive_by_hand(&unit(MOVIE)).map(drop),
+        || (World::with_movie(), ()),
+        |engine, ()| engine.archive_by_hand(&unit(MOVIE)).map(drop),
         |world| {
             assert_archived(world);
             // Nothing but the files, their folders, the manifest and the mark.
@@ -603,4 +607,297 @@ fn videos_and_seasons_are_told_by_their_names() {
         assert_eq!(meta_by_hand(&unit(path)).season, season, "{path}");
     }
     assert_eq!(shown("a\nb\u{1b}[2J ñ"), "a\\nb\\u{1b}[2J ñ");
+}
+
+const EXTRA: &str = "movies/Film (2001)/Extras/making 'of' \"it\".mkv";
+
+fn watched() -> Monitoring {
+    Monitoring {
+        unit: true,
+        episodes: Vec::new(),
+    }
+}
+
+/// The movie archived, and its videos gone from the library as if Radarr had deleted them,
+/// with the task that cleans the rest.
+fn released_by_the_app() -> (World, CleanUnit) {
+    let world = World::with_movie();
+    let task = clean_task(&world, MOVIE);
+    fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+    fs::remove_file(world.library(EXTRA)).unwrap();
+    (world, task)
+}
+
+/// Archives a unit and says what `clean_source` gets for it.
+fn clean_task(world: &World, path: &str) -> CleanUnit {
+    let files = world.run(|_| {}, |engine| engine.archive_by_hand(&unit(path)));
+    CleanUnit {
+        unit: unit(path),
+        files: files.unwrap(),
+        monitoring: watched(),
+    }
+}
+
+fn clean(world: &World, tasks: &[CleanUnit]) -> Result<Vec<String>, Failure> {
+    let left = world.run(|_| {}, |engine| engine.clean_source(3, tasks))?;
+    Ok(left.iter().map(|p| p.as_str().to_owned()).collect())
+}
+
+fn clean_by_hand(world: &World, path: &str) -> Result<Vec<RelPath>, Failure> {
+    world.run(
+        |_| {},
+        |engine| {
+            let plan = engine.plan_clean_by_hand(&unit(path))?;
+            engine.clean(0, plan, None)
+        },
+    )
+}
+
+/// The movie is gone from the library and the disk has the only copy.
+fn assert_released(world: &World, copy: &BTreeMap<String, (String, String)>) {
+    assert_eq!(
+        tree(&world.library("")).keys().collect::<Vec<_>>(),
+        ["movies"]
+    );
+    assert_eq!(&files(&world.disk("")), copy);
+    let manifest = world.manifest();
+    assert_eq!(manifest.status, ManifestStatus::Released);
+    assert_eq!(manifest.files.len(), MOVIE_FILES.len());
+}
+
+#[test]
+fn the_originals_are_deleted_and_the_copy_is_released() {
+    let (world, task) = released_by_the_app();
+    let copy = files(&world.disk(""));
+    assert_eq!(clean(&world, std::slice::from_ref(&task)), Ok(Vec::new()));
+    assert_released(&world, &copy);
+    assert_eq!(world.manifest().monitoring, Some(watched()));
+    // Delivered twice: nothing is left to do.
+    assert_eq!(clean(&world, &[task]), Ok(Vec::new()));
+    assert_released(&world, &copy);
+}
+
+#[test]
+fn a_series_folder_goes_with_its_last_season() {
+    let season = "tv/Show (2001)/Season 01";
+    for other in [None, Some("tvshow.nfo"), Some("Season 02/e1.mkv")] {
+        let world = World::new();
+        world.put(&format!("{season}/e1.mkv"), "one");
+        world.put(&format!("{season}/Subs/e1.srt"), "subtitle");
+        if let Some(other) = other {
+            world.put(&format!("tv/Show (2001)/{other}"), "stays");
+        }
+        let task = clean_task(&world, season);
+        fs::remove_file(world.library(&format!("{season}/e1.mkv"))).unwrap();
+        assert_eq!(clean(&world, &[task]), Ok(Vec::new()), "{other:?}");
+        assert!(!world.library(season).exists());
+        assert_eq!(world.library("tv/Show (2001)").exists(), other.is_some());
+        assert!(world.library("tv").exists());
+    }
+}
+
+#[test]
+fn nothing_is_cleaned_while_a_video_is_there() {
+    let world = World::with_movie();
+    let task = clean_task(&world, MOVIE);
+    // One of the two videos is still there.
+    fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+    let before = tree(&world.library(""));
+    let message = assert_fails(clean(&world, &[task]), ErrorCode::Changed);
+    assert!(message.contains("Sonarr or Radarr"), "{message}");
+    assert_fails(clean_by_hand(&world, MOVIE), ErrorCode::Changed);
+    assert_eq!(tree(&world.library("")), before);
+    let manifest = world.manifest();
+    assert_eq!(manifest.status, ManifestStatus::Verified);
+    assert_eq!(manifest.monitoring, None);
+}
+
+#[test]
+fn a_file_that_was_not_copied_stays_and_is_reported() {
+    for by_hand in [false, true] {
+        let (world, task) = released_by_the_app();
+        world.put("movies/Film (2001)/late.srt", "arrived after the copy");
+        let left = if by_hand {
+            let left = clean_by_hand(&world, MOVIE).unwrap();
+            left.iter().map(|p| p.as_str().to_owned()).collect()
+        } else {
+            clean(&world, &[task]).unwrap()
+        };
+        assert_eq!(left, ["movies/Film (2001)/late.srt"]);
+        let library: Vec<_> = tree(&world.library("")).into_keys().collect();
+        assert_eq!(
+            library,
+            [
+                "movies",
+                "movies/Film (2001)",
+                "movies/Film (2001)/late.srt"
+            ]
+        );
+    }
+}
+
+/// Changes something after the copy was made.
+type Spoil = fn(&World, &mut CleanUnit);
+
+fn rewrite(path: &Path, content: &str, keep_date: bool) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, content).unwrap();
+    if keep_date {
+        set_modified(&File::open(path).unwrap(), modified).unwrap();
+    }
+}
+
+/// The same name, size and date on another inode.
+fn replace(path: &Path) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    let new = path.with_extension("new");
+    fs::copy(path, &new).unwrap();
+    set_modified(&File::open(&new).unwrap(), modified).unwrap();
+    fs::rename(&new, path).unwrap();
+}
+
+#[test]
+fn nothing_is_deleted_unless_every_file_is_as_it_was_copied() {
+    let spoils: [(&str, Spoil); 7] = [
+        ("another size", |w, _| {
+            rewrite(&w.library(SUBTITLE), "a longer subtitle", true);
+        }),
+        ("another date", |w, _| date(&w.library(SUBTITLE), 1)),
+        ("another inode", |w, _| replace(&w.library(SUBTITLE))),
+        ("no copy", |w, _| fs::remove_file(w.disk(SUBTITLE)).unwrap()),
+        ("a copy of another size", |w, _| {
+            rewrite(&w.disk(SUBTITLE), "short", true);
+        }),
+        // The one the app deleted: what is on the disk is all there is.
+        ("no copy of the video", |w, _| {
+            fs::remove_file(w.disk(VIDEO_FILE)).unwrap();
+        }),
+        ("another hash on the list", |_, task| {
+            for file in &mut task.files {
+                file.sha256 = Some("0".repeat(64));
+            }
+        }),
+    ];
+    for (name, spoil) in spoils {
+        let (world, mut task) = released_by_the_app();
+        spoil(&world, &mut task);
+        let before = tree(&world.library(""));
+        assert_fails(clean(&world, &[task]), ErrorCode::Changed);
+        assert_eq!(tree(&world.library("")), before, "{name}");
+        assert_eq!(world.manifest().status, ManifestStatus::Verified, "{name}");
+    }
+}
+
+#[test]
+fn by_hand_sizes_and_dates_are_compared_with_the_manifest() {
+    let (world, _) = released_by_the_app();
+    // By hand there is no inode to compare: the file is the same to all that was recorded.
+    replace(&world.library(SUBTITLE));
+    let copy = files(&world.disk(""));
+    assert_eq!(clean_by_hand(&world, MOVIE), Ok(Vec::new()));
+    assert_released(&world, &copy);
+    assert_eq!(world.manifest().monitoring, None);
+
+    for change in [
+        |w: &World| rewrite(&w.library(SUBTITLE), "a longer subtitle", true),
+        |w: &World| date(&w.library(SUBTITLE), 1),
+    ] {
+        let (world, _) = released_by_the_app();
+        change(&world);
+        let before = tree(&world.library(""));
+        assert_fails(clean_by_hand(&world, MOVIE), ErrorCode::Changed);
+        assert_eq!(tree(&world.library("")), before);
+    }
+}
+
+#[test]
+fn by_hand_the_copy_is_read_again_before_anything_is_deleted() {
+    let (world, _) = released_by_the_app();
+    rewrite(
+        &world.disk(VIDEO_FILE),
+        "thirty bytes of a short videO.",
+        true,
+    );
+    let before = tree(&world.library(""));
+    let message = assert_fails(clean_by_hand(&world, MOVIE), ErrorCode::Changed);
+    assert!(message.contains("another content"), "{message}");
+    assert_eq!(tree(&world.library("")), before);
+}
+
+#[test]
+fn rechecking_compares_the_originals_and_the_copies() {
+    let world = World::with_movie();
+    let task = clean_task(&world, MOVIE);
+    let source = SourceUnit {
+        unit: task.unit,
+        files: task.files,
+    };
+    let recheck = |rehash| {
+        let units = std::slice::from_ref(&source);
+        world.run(|_| {}, |engine| engine.recheck_source(units, rehash))
+    };
+    recheck(false).unwrap();
+    recheck(true).unwrap();
+
+    // A file of more in the original counts too.
+    world.put("movies/Film (2001)/late.srt", "late");
+    assert_fails(recheck(false), ErrorCode::Changed);
+    fs::remove_file(world.library("movies/Film (2001)/late.srt")).unwrap();
+
+    // A bad block on the disk: only reading it again shows it.
+    rewrite(&world.disk(SUBTITLE), "a subtitlE", true);
+    recheck(false).unwrap();
+    assert_fails(recheck(true), ErrorCode::Changed);
+    rewrite(&world.disk(SUBTITLE), "a subtitle", true);
+
+    let before = tree(&world.library(""));
+    fs::remove_file(world.library(SUBTITLE)).unwrap();
+    assert_fails(recheck(false), ErrorCode::Changed);
+    assert_eq!(tree(&world.library("")).len(), before.len() - 1);
+    assert_eq!(world.manifest().status, ManifestStatus::Verified);
+}
+
+#[test]
+fn every_unit_is_checked_before_any_is_cleaned() {
+    let season = "tv/Show (2001)/Season 01";
+    let (world, movie) = released_by_the_app();
+    world.put(&format!("{season}/e1.srt"), "subtitle");
+    let second = clean_task(&world, season);
+    fs::remove_file(world.disk(&format!("{season}/e1.srt"))).unwrap();
+    let before = tree(&world.library(""));
+    assert_fails(clean(&world, &[movie, second]), ErrorCode::Changed);
+    assert_eq!(tree(&world.library("")), before);
+}
+
+#[test]
+fn cleaning_killed_at_any_step_ends_well_when_repeated() {
+    cut_everywhere(
+        released_by_the_app,
+        |engine, task| {
+            let left = engine.clean_source(3, std::slice::from_ref(task))?;
+            assert_eq!(left, []);
+            Ok(())
+        },
+        |world| {
+            let copy = files(&world.disk(""));
+            assert_eq!(copy.len(), MOVIE_FILES.len());
+            assert_released(world, &copy);
+            assert!(!tree(&world.disk("")).keys().any(|n| n.contains(".tmp")));
+        },
+    );
+}
+
+#[test]
+fn without_the_disk_no_more_originals_are_deleted() {
+    let (world, task) = released_by_the_app();
+    let mark = world.disk(MARK);
+    let pull = move |name| {
+        if name == "removed" {
+            let _ = fs::remove_file(&mark);
+        }
+    };
+    let result = world.run(pull, |engine| engine.clean_source(3, &[task]));
+    assert_fails(result, ErrorCode::DiskMissing);
+    // Two files were to be deleted: the second one is still there.
+    assert_eq!(files(&world.library("")).len(), 1);
 }

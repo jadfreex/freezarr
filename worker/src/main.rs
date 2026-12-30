@@ -43,6 +43,9 @@ enum Command {
     Archive(Unit),
     /// Read the copy of a unit again from the disk and compare it with its manifest.
     Verify(Unit),
+    /// Delete from the library what is safely on the disk. Delete the videos in Sonarr or
+    /// Radarr first.
+    CleanSource(Unit),
     /// List what is archived.
     List,
 }
@@ -73,6 +76,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Inspect(Unit { unit }) => commands::inspect(&path()?, unit),
         Command::Archive(Unit { unit }) => commands::archive(&path()?, &unit),
         Command::Verify(Unit { unit }) => commands::verify(&path()?, &unit),
+        Command::CleanSource(Unit { unit }) => commands::clean_source(&path()?, &unit),
         Command::List => commands::list(&path()?),
     }
 }

@@ -1,6 +1,11 @@
-//! The engine: what copies and verifies. It is given the disk and the agent; the
-//! commands and, later, the daemon say what to do with them.
+//! The engine: what copies, verifies and deletes. It is given the disk and the agent;
+//! the commands and, later, the daemon say what to do with them.
+//!
+//! Whatever deletes checks everything first, every unit of the task, and deletes nothing if any
+//! check fails.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::thread;
@@ -15,10 +20,22 @@ use crate::hash::hex;
 use crate::library::Library;
 use crate::protocol::agent::{MAX_BODY, is_temp_name};
 use crate::protocol::manifest::{
-    Ids, Manifest, ManifestFile, ManifestStatus, SchemaVersion, UnitKind,
+    Ids, Manifest, ManifestFile, ManifestStatus, Monitoring, SchemaVersion, UnitKind,
 };
-use crate::protocol::web::{CopyUnit, ErrorCode, FileInfo, UnitFiles, UnitMeta, UnitRef};
+use crate::protocol::web::{
+    CleanUnit, CopyUnit, ErrorCode, FileInfo, SourceUnit, UnitFiles, UnitMeta, UnitRef,
+};
 use crate::protocol::{RelPath, UnitPath};
+
+/// What [`Engine::clean`] is going to do, once everything has been checked.
+pub struct CleanPlan {
+    unit: UnitPath,
+    /// To delete from the library, as they were seen there.
+    pub delete: Vec<FileInfo>,
+    /// In the unit and not on the list: they stay. Relative to the unit.
+    pub stay: Vec<RelPath>,
+    manifest: Manifest,
+}
 
 /// What `archive` by hand takes for a video, in lower or upper case.
 const VIDEO: &[&str] = &[
@@ -393,10 +410,260 @@ impl<'a> Engine<'a> {
         Ok(sha256)
     }
 
+    /// Whether originals and copies are still as they were copied, before the originals are
+    /// deleted. With `rehash`, the copies are read again. Deletes nothing.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
+    pub fn recheck_source(&mut self, units: &[SourceUnit], rehash: bool) -> Result<(), Failure> {
+        for unit in units {
+            let result = self.recheck_unit(unit, rehash);
+            self.blame_disk(result)?;
+        }
+        Ok(())
+    }
+
+    fn recheck_unit(&mut self, source: &SourceUnit, rehash: bool) -> Result<(), Failure> {
+        let unit = &source.unit;
+        require_unit(unit)?;
+        self.disk.check()?;
+        let manifest = recorded(self.disk, unit)?;
+        let listing = library_files(self.library, unit)?;
+        // A file that arrived since counts too: it has to be copied before anything is deleted.
+        for now in &listing {
+            if !source.files.iter().any(|f| same_file(f, now)) {
+                return Err(changed("it is not as it was copied").at(now.path.as_str()));
+            }
+        }
+        if listing.len() != source.files.len() {
+            return Err(changed(format!(
+                "files are gone from {} since it was copied",
+                unit.as_str()
+            )));
+        }
+        for file in &source.files {
+            let record = self.require_copy(&manifest, file)?;
+            if rehash {
+                self.disk.check()?;
+                let path = format!("{}/{}", unit.as_str(), record.path.as_str());
+                if self.disk.hash(&path)? != record.sha256 {
+                    return Err(changed("the copy has another content now").at(&path));
+                }
+            }
+        }
+        self.disk.check()
+    }
+
+    /// The record of a file of the list, whose copy is on the disk with its size.
+    fn require_copy<'m>(
+        &self,
+        manifest: &'m Manifest,
+        file: &FileInfo,
+    ) -> Result<&'m ManifestFile, Failure> {
+        let path = format!("{}/{}", manifest.unit.as_str(), file.path.as_str());
+        let record = manifest
+            .files
+            .iter()
+            .find(|r| r.path == file.path)
+            .filter(|r| r.size == file.size && file.sha256.as_ref() == Some(&r.sha256))
+            .ok_or_else(|| changed("it is not what the copy holds").at(&path))?;
+        self.require_on_disk(&path, record)?;
+        Ok(record)
+    }
+
+    fn require_on_disk(&self, path: &str, record: &ManifestFile) -> Result<(), Failure> {
+        let there = self.disk.metadata(path)?;
+        if there.is_some_and(|m| m.is_file() && m.len() == record.size) {
+            Ok(())
+        } else {
+            Err(changed("the copy is missing or has another size").at(path))
+        }
+    }
+
+    /// The web's `clean_source`. What is left in the library because it was not on the
+    /// list comes back, relative to the media folder.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
+    pub fn clean_source(&mut self, job: u64, units: &[CleanUnit]) -> Result<Vec<RelPath>, Failure> {
+        let mut plans = Vec::new();
+        for unit in units {
+            let plan = self.check_clean(&unit.unit, &unit.files);
+            plans.push((self.blame_disk(plan)?, unit.monitoring.clone()));
+        }
+        let mut leftover = Vec::new();
+        for (plan, monitoring) in plans {
+            leftover.extend(self.clean(job, plan, Some(monitoring))?);
+        }
+        Ok(leftover)
+    }
+
+    /// Everything that has to hold before an original is deleted. `files` is the list of what
+    /// may be: each file with the inode it had and the SHA-256 of its copy.
+    fn check_clean(&mut self, unit: &UnitPath, files: &[FileInfo]) -> Result<CleanPlan, Failure> {
+        require_unit(unit)?;
+        self.disk.check()?;
+        let manifest = recorded(self.disk, unit)?;
+        let listing = library_files(self.library, unit)?;
+        // A video is deleted by Sonarr or Radarr, never here.
+        require_no_video(&manifest, &listing)?;
+        for file in files {
+            self.require_copy(&manifest, file)?;
+        }
+        // Also of what the app has already deleted: its copy is the only one.
+        for record in &manifest.files {
+            let path = format!("{}/{}", unit.as_str(), record.path.as_str());
+            self.require_on_disk(&path, record)?;
+        }
+        let mut plan = CleanPlan {
+            unit: unit.clone(),
+            delete: Vec::new(),
+            stay: Vec::new(),
+            manifest,
+        };
+        for now in listing {
+            match files.iter().find(|f| f.path == now.path) {
+                Some(listed) if same_file(listed, &now) => plan.delete.push(listed.clone()),
+                Some(_) => {
+                    return Err(changed("it is not as it was copied").at(now.path.as_str()));
+                }
+                None => plan.stay.push(now.path),
+            }
+        }
+        Ok(plan)
+    }
+
+    /// By hand: sizes and dates are compared with the manifest, the inodes are the ones
+    /// there now, and the copy is always read again.
+    pub fn plan_clean_by_hand(&mut self, unit: &UnitPath) -> Result<CleanPlan, Failure> {
+        require_unit(unit)?;
+        let plan = self.plan_from_manifest(unit);
+        self.blame_disk(plan)
+    }
+
+    fn plan_from_manifest(&mut self, unit: &UnitPath) -> Result<CleanPlan, Failure> {
+        self.disk.check()?;
+        let manifest = recorded(self.disk, unit)?;
+        let listing = library_files(self.library, unit)?;
+        // Said before the copy is read, which takes long.
+        require_no_video(&manifest, &listing)?;
+        let mut files = Vec::new();
+        for now in listing {
+            let Some(record) = manifest.files.iter().find(|r| r.path == now.path) else {
+                continue;
+            };
+            if (record.size, &record.mtime_ns) != (now.size, &now.mtime_ns) {
+                return Err(changed("it is not what was copied").at(now.path.as_str()));
+            }
+            files.push(FileInfo {
+                sha256: Some(record.sha256.clone()),
+                ..now
+            });
+        }
+        let plan = self.check_clean(unit, &files)?;
+        let copy = verify(self.disk, unit)?;
+        if !copy.problems.is_empty() {
+            return Err(changed(format!(
+                "the copy is not as recorded: {}",
+                copy.problems.join("; ")
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// Deletes from the library what [`Engine::check_clean`] found to delete. Returns what stays in the
+    /// unit, relative to the media folder.
+    pub fn clean(
+        &mut self,
+        job: u64,
+        plan: CleanPlan,
+        monitoring: Option<Monitoring>,
+    ) -> Result<Vec<RelPath>, Failure> {
+        let result = self.delete_originals(job, plan, monitoring);
+        self.blame_disk(result)
+    }
+
+    fn delete_originals(
+        &mut self,
+        job: u64,
+        plan: CleanPlan,
+        monitoring: Option<Monitoring>,
+    ) -> Result<Vec<RelPath>, Failure> {
+        let CleanPlan {
+            unit,
+            delete,
+            mut manifest,
+            ..
+        } = plan;
+        let temp = temporary(job, &format!("{}/{MANIFEST}", unit.as_str()));
+        if monitoring.is_some() {
+            manifest.monitoring = monitoring;
+            self.disk.check()?;
+            self.disk.write_manifest(&manifest, &temp, true)?;
+        }
+        self.step("noted");
+
+        for file in &delete {
+            // Without the disk, no more originals are deleted.
+            self.disk.check()?;
+            let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+            self.library
+                .remove(&rel(&path)?, file)
+                .map_err(|e| e.at(&path))?;
+            self.step("removed");
+        }
+        for folder in folders_to_remove(&unit, &manifest) {
+            // One that is not empty stays.
+            self.library.rmdir_empty(&rel(&folder)?)?;
+            self.step("removed folder");
+        }
+
+        manifest.status = ManifestStatus::Released;
+        self.disk.check()?;
+        self.disk.write_manifest(&manifest, &temp, true)?;
+        self.step("released");
+        let left = self.library.list(&rel(unit.as_str())?)?;
+        left.iter()
+            .map(|f| rel(&format!("{}/{}", unit.as_str(), f.path.as_str())))
+            .collect()
+    }
+
     /// An error while the disk is gone is the disk being gone.
     fn blame_disk<T>(&self, result: Result<T, Failure>) -> Result<T, Failure> {
         result.map_err(|e| self.disk.check().err().unwrap_or(e))
     }
+}
+
+/// The videos of the unit have to be gone, deleted by whoever manages them.
+fn require_no_video(manifest: &Manifest, listing: &[FileInfo]) -> Result<(), Failure> {
+    let video = listing
+        .iter()
+        .find(|f| manifest.files.iter().any(|r| r.tracked && r.path == f.path));
+    match video {
+        None => Ok(()),
+        Some(video) => Err(changed(
+            "the video is still in the library: delete it in Sonarr or Radarr first",
+        )
+        .at(video.path.as_str())),
+    }
+}
+
+/// The folders that may be left empty, the deepest first: those inside the unit, the unit and,
+/// for a season, the series.
+fn folders_to_remove(unit: &UnitPath, manifest: &Manifest) -> Vec<String> {
+    let mut inside = BTreeSet::new();
+    for file in &manifest.files {
+        let path = file.path.as_str();
+        for (end, _) in path.match_indices('/') {
+            inside.insert(format!("{}/{}", unit.as_str(), &path[..end]));
+        }
+    }
+    let mut folders: Vec<String> = inside.into_iter().collect();
+    folders.sort_by_key(|folder| Reverse(folder.matches('/').count()));
+    folders.push(unit.as_str().to_owned());
+    if manifest.kind == UnitKind::Season
+        && let Some((series, _)) = unit.as_str().rsplit_once('/')
+        && series.contains('/')
+    {
+        folders.push(series.to_owned());
+    }
+    folders
 }
 
 /// What each unit holds in the library.

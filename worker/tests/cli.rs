@@ -1,0 +1,193 @@
+//! The commands used by hand, with the agent on this machine.
+
+mod common;
+
+use std::fs;
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Install, failed, files, succeeded};
+
+const MOVIE: &str = "movies/Amélie's \"film\" (2001)";
+
+fn video() -> String {
+    format!("{MOVIE}/film.mkv")
+}
+
+fn subtitle() -> String {
+    format!("{MOVIE}/film.es.srt")
+}
+
+fn with_movie() -> Install {
+    let install = Install::local();
+    install.put(&video(), b"the video");
+    install.put(&subtitle(), b"the subtitle");
+    install
+}
+
+fn manifest(install: &Install) -> String {
+    fs::read_to_string(install.disk(MOVIE).join(".freezarr.json")).unwrap()
+}
+
+#[test]
+fn init_disk_marks_a_disk_once() {
+    let install = Install::local();
+    assert_eq!(install.disk_id.len(), 32);
+    let said = failed(install.run(&["init-disk"]));
+    assert!(said.contains("conflict") && said.contains("mark"), "{said}");
+}
+
+#[test]
+fn check_and_inspect_say_what_there_is() {
+    let install = with_movie();
+    let before = files(&install.library(""));
+    let report = install.ok(&["check"]);
+    for line in [
+        "config  ok",
+        "disk    ok",
+        "agent   ok",
+        "movies  ok",
+        "tv      ok",
+    ] {
+        assert!(report.contains(line), "{line} in {report}");
+    }
+    // It writes nothing, not even the folders it asks about.
+    assert!(!install.library("tv").exists());
+    assert_eq!(files(&install.library("")), before);
+    assert_eq!(fs::read_dir(install.disk("")).unwrap().count(), 1);
+
+    let listed = install.ok(&["inspect", MOVIE]);
+    for shown in ["film.mkv", "film.es.srt", "1 link", "2 files"] {
+        assert!(listed.contains(shown), "{shown} in {listed}");
+    }
+}
+
+#[test]
+fn check_reports_each_thing_that_is_wrong() {
+    let mut install = Install::local();
+    install.configure("another", 0);
+    let output = install.run(&["check"]);
+    let report = String::from_utf8_lossy(&output.stdout).into_owned();
+    failed(output);
+    assert!(report.contains("disk    FAIL  disk_missing"), "{report}");
+    assert!(report.contains("agent   ok"), "{report}");
+}
+
+#[test]
+fn clean_source_is_confirmed_by_typing_the_name_at_a_terminal() {
+    let install = with_movie();
+    let copied = install.ok(&["archive", MOVIE]);
+    assert!(copied.contains("2 files") && copied.contains("Nothing was deleted"));
+    assert!(install.ok(&["verify", MOVIE]).contains("As recorded"));
+    let listed = install.ok(&["list"]);
+    assert!(
+        listed.contains("verified") && listed.contains(MOVIE),
+        "{listed}"
+    );
+    // Radarr deletes the video.
+    fs::remove_file(install.library(&video())).unwrap();
+    let before = files(&install.library(""));
+
+    let said = failed(install.run(&["clean-source", MOVIE]));
+    assert!(said.contains("terminal"), "{said}");
+    // There is no option to skip the question.
+    for option in ["--yes", "-y", "--force"] {
+        failed(install.at_a_terminal(&["clean-source", option, MOVIE], ""));
+    }
+    let almost = format!("{MOVIE} \n");
+    for typed in ["\n", "y\n", "yes\n", "movies\n", almost.as_str()] {
+        let said = failed(install.at_a_terminal(&["clean-source", MOVIE], typed));
+        assert!(said.contains("nothing was deleted"), "{typed:?}: {said}");
+    }
+    assert_eq!(files(&install.library("")), before);
+    assert!(manifest(&install).contains("\"status\": \"verified\""));
+
+    let typed = format!("{MOVIE}\n");
+    let screen = succeeded(install.at_a_terminal(&["clean-source", MOVIE], &typed));
+    assert!(screen.contains(&subtitle()), "{screen}");
+    assert!(screen.contains("not a backup"), "{screen}");
+    assert_eq!(files(&install.library("")), []);
+    assert!(manifest(&install).contains("\"status\": \"released\""));
+    assert!(install.ok(&["list"]).contains("released"));
+}
+
+#[test]
+fn no_command_touches_a_disk_without_its_mark() {
+    let mut install = with_movie();
+    install.ok(&["archive", MOVIE]);
+    fs::remove_file(install.library(&video())).unwrap();
+    let mark = fs::read(install.disk(".freezarr-disk.json")).unwrap();
+    let id = install.disk_id.clone();
+
+    for marked_with_another_id in [false, true] {
+        if marked_with_another_id {
+            fs::write(install.disk(".freezarr-disk.json"), &mark).unwrap();
+            install.configure(&"0".repeat(32), 0);
+        } else {
+            fs::remove_file(install.disk(".freezarr-disk.json")).unwrap();
+            install.configure(&id, 0);
+        }
+        let before = (files(&install.library("")), files(&install.disk("")));
+        let typed = format!("{MOVIE}\n");
+        for command in [["archive", MOVIE], ["verify", MOVIE]] {
+            let said = failed(install.run(&command));
+            assert!(said.contains("disk_missing"), "{command:?}: {said}");
+        }
+        let said = failed(install.at_a_terminal(&["clean-source", MOVIE], &typed));
+        assert!(said.contains("disk_missing"), "clean-source: {said}");
+        assert!(failed(install.run(&["list"])).contains("disk_missing"));
+        failed(install.run(&["check"]));
+        assert_eq!(
+            (files(&install.library("")), files(&install.disk(""))),
+            before
+        );
+    }
+}
+
+#[test]
+fn a_killed_copy_is_continued_and_one_command_runs_at_a_time() {
+    let mut install = Install::local();
+    let big = "movies/Big (2001)/big.mkv";
+    let content: Vec<u8> = (0..20 << 20).map(|i| (i % 251) as u8).collect();
+    install.put(big, &content);
+    // The first block is 8 MiB, and then it waits 8 seconds.
+    install.configure(&install.disk_id.clone(), 1);
+    let mut copying = install
+        .command(&["archive", "movies/Big (2001)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let folder = install.disk("movies/Big (2001)");
+    let temporary = || {
+        let folder = fs::read_dir(&folder).ok()?;
+        folder
+            .map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|entry| entry.metadata().unwrap().len())
+    };
+    let started = Instant::now();
+    while temporary().is_none_or(|len| len < 8 << 20) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "nothing copied"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let said = failed(install.run(&["list"]));
+    assert!(said.contains("busy"), "{said}");
+    // SIGKILL.
+    copying.kill().unwrap();
+    copying.wait().unwrap();
+    let left = temporary().unwrap();
+    assert!(left >= 8 << 20 && left < content.len() as u64, "{left}");
+
+    install.configure(&install.disk_id.clone(), 0);
+    install.ok(&["archive", "movies/Big (2001)"]);
+    assert_eq!(temporary(), None);
+    assert_eq!(fs::read(install.disk(big)).unwrap(), content);
+    install.ok(&["verify", "movies/Big (2001)"]);
+}
