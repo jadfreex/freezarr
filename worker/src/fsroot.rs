@@ -261,14 +261,19 @@ impl Root {
         }
     }
 
-    /// Takes the lock that keeps two executions apart, held until the root is dropped. `false`
-    /// if another process has it.
+    /// Takes the lock that keeps two executions apart. `false` if another process has it.
+    /// Release it with [`Root::unlock`]: closing the folder is not enough while a process that
+    /// is being started still has a copy of the descriptor.
     pub fn try_lock(&self) -> Result<bool, Errno> {
         match flock(&self.0, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(true),
             Err(Errno::WOULDBLOCK) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    pub fn unlock(&self) -> Result<(), Errno> {
+        flock(&self.0, FlockOperation::Unlock)
     }
 
     /// Whether `other` is the same folder, on the same filesystem.

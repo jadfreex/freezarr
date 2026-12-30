@@ -2,6 +2,7 @@
 
 use std::fs::{File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,9 +35,27 @@ struct Mark {
     id: String,
 }
 
+/// A folder held for this process alone, until it is dropped.
+struct Locked(Root);
+
+impl Deref for Locked {
+    type Target = Root;
+
+    fn deref(&self) -> &Root {
+        &self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // If it fails there is nothing left to do: the lock goes with the process.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Disk {
     path: PathBuf,
-    root: Root,
+    root: Locked,
     /// The one in the configuration.
     id: String,
 }
@@ -318,7 +337,7 @@ fn read_mark(root: &Root) -> Result<String, String> {
 }
 
 /// The folder at `path`, with the lock that keeps two executions apart.
-fn locked(path: &Path) -> Result<Root, Failure> {
+fn locked(path: &Path) -> Result<Locked, Failure> {
     let root = Root::new(path).map_err(|e| {
         let message = format!("{}: {e}", path.display());
         Failure::new(ErrorCode::DiskMissing, message)
@@ -329,7 +348,7 @@ fn locked(path: &Path) -> Result<Root, Failure> {
             "another freezarr command or service is using the disk",
         ));
     }
-    Ok(root)
+    Ok(Locked(root))
 }
 
 /// Makes the folder at `path` an archive disk, if it can be one, and returns its id.
