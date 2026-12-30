@@ -1,0 +1,8 @@
+{
+  "status": "ok",
+  "output": {
+    "kind": "list_archives",
+    "manifests": [],
+    "unreadable": [{ "unit": "tv/../Season 03", "reason": "broken JSON" }]
+  }
+}

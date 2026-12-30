@@ -164,7 +164,7 @@ pub struct Progress {
     pub phase: Phase,
     pub bytes_done: u64,
     pub bytes_total: u64,
-    /// The file in hand, to show it.
+    /// The file in hand, relative to the media folder.
     pub file: Option<RelPath>,
 }
 
@@ -222,7 +222,18 @@ pub enum Output {
     DeleteArchive {},
     ListArchives {
         manifests: Vec<Manifest>,
+        /// The ones that could not be read: a bad one does not hide the rest.
+        unreadable: Vec<UnreadableManifest>,
     },
+}
+
+/// A manifest with another schema, an unknown field or broken JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct UnreadableManifest {
+    pub unit: UnitPath,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

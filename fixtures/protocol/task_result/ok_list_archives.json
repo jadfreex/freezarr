@@ -24,6 +24,7 @@
         ],
         "monitoring": { "unit": true, "episodes": [] }
       }
-    ]
+    ],
+    "unreadable": [{ "unit": "tv/Serie (2001)/Season 03", "reason": "schema 2, expected 1" }]
   }
 }

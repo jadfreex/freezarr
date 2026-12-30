@@ -2,6 +2,7 @@
 import type { Manifest } from "./Manifest";
 import type { RelPath } from "./RelPath";
 import type { UnitFiles } from "./UnitFiles";
+import type { UnreadableManifest } from "./UnreadableManifest";
 
 /**
  * One variant for each kind of task.
@@ -19,4 +20,11 @@ export type Output =
     }
   | { kind: "restore_copy"; units: Array<UnitFiles> }
   | { kind: "delete_archive" }
-  | { kind: "list_archives"; manifests: Array<Manifest> };
+  | {
+      kind: "list_archives";
+      manifests: Array<Manifest>;
+      /**
+       * The ones that could not be read: a bad one does not hide the rest.
+       */
+      unreadable: Array<UnreadableManifest>;
+    };

@@ -12,6 +12,7 @@ import type { Progress } from "../generated/Progress";
 import type { TaskResult } from "../generated/TaskResult";
 import type { UnitFiles } from "../generated/UnitFiles";
 import type { UnitKind } from "../generated/UnitKind";
+import type { UnreadableManifest } from "../generated/UnreadableManifest";
 
 export const PROTOCOL = 1;
 const SCHEMA = 1;
@@ -198,7 +199,10 @@ const output = tagged<"kind", Output>("kind", {
   clean_source: { leftover: list(path) },
   restore_copy: { units: unitFiles },
   delete_archive: {},
-  list_archives: { manifests: list(manifest) },
+  list_archives: {
+    manifests: list(manifest),
+    unreadable: list(object<UnreadableManifest>({ unit: path, reason: text })),
+  },
 });
 
 const taskResult = tagged<"status", TaskResult>("status", {

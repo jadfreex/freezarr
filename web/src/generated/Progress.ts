@@ -10,7 +10,7 @@ export type Progress = {
   bytes_done: number;
   bytes_total: number;
   /**
-   * The file in hand, to show it.
+   * The file in hand, relative to the media folder.
    */
   file: RelPath | null;
 };

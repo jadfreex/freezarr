@@ -16,7 +16,11 @@ const root = join(import.meta.dir, "../../../fixtures/protocol");
 
 // The executor sends manifests only inside the answer to `list_archives`.
 function parseManifest(manifest: unknown): unknown {
-  const output = { kind: "list_archives", manifests: [manifest] };
+  const output = {
+    kind: "list_archives",
+    manifests: [manifest],
+    unreadable: [],
+  };
   const result = parseTaskResult({ status: "ok", output });
   if (result.status !== "ok" || result.output.kind !== "list_archives")
     return result;
