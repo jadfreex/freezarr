@@ -1,0 +1,10 @@
+{
+  "body_len": 0,
+  "message": {
+    "op": "remove",
+    "path": "tv/Serie (2001)/Season 02/Serie - S02E01.es.srt",
+    "size": 2048,
+    "mtime_ns": "1700000000123456789",
+    "ino": "9007199254740995"
+  }
+}

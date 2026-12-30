@@ -1,0 +1,16 @@
+{
+  "body_len": 0,
+  "message": {
+    "op": "list",
+    "files": [
+      {
+        "path": "Serie - S02E01.mkv",
+        "size": 1048576,
+        "mtime_ns": "1700000000123456789",
+        "ino": "9007199254740993",
+        "nlink": 1,
+        "sha256": null
+      }
+    ]
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "body_len": 0,
+  "message": { "op": "read", "path": "tv/Serie (2001)/Season 02/Serie - S02E01.mkv", "offset": 0, "len": 8388608 }
+}

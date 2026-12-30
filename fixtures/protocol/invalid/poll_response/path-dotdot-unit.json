@@ -1,0 +1,4 @@
+{
+  "protocol": 1,
+  "task": { "kind": "inspect", "id": 1, "job_id": 1, "units": [{ "unit": "tv/../../Season 02" }] }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "status": "released",
+  "unit": "tv/Serie (2001)/Season 02",
+  "kind": "season",
+  "title": "Serie",
+  "year": 2001,
+  "season": 2,
+  "ids": { "tvdb": 1, "tmdb": null, "imdb": null },
+  "archived_at": "2026-12-30T00:00:00Z",
+  "files": [
+    {
+      "path": "Serie - S02E01.mkv",
+      "size": 1048576,
+      "mtime_ns": "1700000000123456789",
+      "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+      "tracked": true
+    }
+  ],
+  "monitoring": {
+    "unit": true,
+    "episodes": [
+      { "season": 2, "episode": 1, "monitored": true },
+      { "season": 2, "episode": 2, "monitored": false }
+    ]
+  }
+}

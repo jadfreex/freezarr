@@ -1,0 +1,11 @@
+{
+  "body_len": 0,
+  "message": {
+    "op": "commit",
+    "tmp": "tv/Serie (2001)/Season 02/.freezarr-1-0.tmp",
+    "path": "tv/Serie (2001)/Season 02/Serie - S02E01.mkv",
+    "size": 1048576,
+    "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+    "mtime_ns": "1700000000123456789"
+  }
+}
