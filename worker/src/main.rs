@@ -1,4 +1,8 @@
-// Nothing uses the protocol until the agent exists. The tests use all of it.
+// Nothing uses these until the agent exists. The tests use them.
+#[cfg_attr(not(test), expect(dead_code))]
+mod fsroot;
+#[cfg_attr(not(test), expect(dead_code))]
+mod hash;
 #[cfg_attr(not(test), expect(dead_code))]
 mod protocol;
 
