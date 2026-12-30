@@ -95,6 +95,48 @@ impl Library {
         }
     }
 
+    /// Writes into a temporary of the library from `offset` on.
+    pub fn write(&mut self, tmp: &RelPath, offset: u64, bytes: &[u8]) -> Result<(), Failure> {
+        let request = Request::Write {
+            path: tmp.clone(),
+            offset,
+        };
+        match self.ask(&request, bytes)? {
+            Response::Write { written } if written == bytes.len() as u64 => Ok(()),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// Turns a temporary into `path`, if the disk of the library holds what was sent.
+    pub fn commit(
+        &mut self,
+        tmp: &RelPath,
+        path: &RelPath,
+        size: u64,
+        sha256: &str,
+        mtime_ns: &str,
+    ) -> Result<(), Failure> {
+        let request = Request::Commit {
+            tmp: tmp.clone(),
+            path: path.clone(),
+            size,
+            sha256: sha256.to_owned(),
+            mtime_ns: mtime_ns.to_owned(),
+        };
+        match self.ask(&request, &[])? {
+            Response::Commit {} => Ok(()),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    pub fn mkdir(&mut self, dir: &RelPath) -> Result<(), Failure> {
+        let request = Request::Mkdir { dir: dir.clone() };
+        match self.ask(&request, &[])? {
+            Response::Mkdir {} => Ok(()),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
     /// Deletes a file only if it is still as listed.
     pub fn remove(&mut self, path: &RelPath, listed: &FileInfo) -> Result<RemoveOutcome, Failure> {
         let request = Request::Remove {

@@ -46,6 +46,10 @@ enum Command {
     /// Delete from the library what is safely on the disk. Delete the videos in Sonarr or
     /// Radarr first.
     CleanSource(Unit),
+    /// Copy a released unit back to the library and verify it. The copy stays on the disk.
+    Restore(Unit),
+    /// Delete the copy of a unit whose videos are in the library.
+    DeleteArchive(Unit),
     /// List what is archived.
     List,
 }
@@ -77,6 +81,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Archive(Unit { unit }) => commands::archive(&path()?, &unit),
         Command::Verify(Unit { unit }) => commands::verify(&path()?, &unit),
         Command::CleanSource(Unit { unit }) => commands::clean_source(&path()?, &unit),
+        Command::Restore(Unit { unit }) => commands::restore(&path()?, &unit),
+        Command::DeleteArchive(Unit { unit }) => commands::delete_archive(&path()?, &unit),
         Command::List => commands::list(&path()?),
     }
 }

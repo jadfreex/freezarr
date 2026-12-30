@@ -76,6 +76,7 @@ impl World {
         let mut library = library::in_process(&self.library(""));
         let settings = Settings {
             disk_reserve: 0,
+            library_reserve: 0,
             bandwidth: 0,
             block: 4,
         };
@@ -900,4 +901,484 @@ fn without_the_disk_no_more_originals_are_deleted() {
     assert_fails(result, ErrorCode::DiskMissing);
     // Two files were to be deleted: the second one is still there.
     assert_eq!(files(&world.library("")).len(), 1);
+}
+
+const SEASON: &str = "tv/Show (2001)/Season 01";
+
+/// The movie archived and cleaned: the disk has the only copy.
+fn released() -> World {
+    let (world, task) = released_by_the_app();
+    clean(&world, &[task]).unwrap();
+    world
+}
+
+fn restore(world: &World) -> Result<Vec<FileInfo>, Failure> {
+    world.run(|_| {}, |engine| engine.restore(5, &unit(MOVIE)))
+}
+
+/// Released and back in the library, with the task that deletes the copy.
+fn restored() -> (World, DeleteUnit) {
+    let world = released();
+    let task = DeleteUnit {
+        unit: unit(MOVIE),
+        tracked: ["Film (2001).mkv", "Extras/making 'of' \"it\".mkv"]
+            .map(|p| rel(p).unwrap())
+            .to_vec(),
+        files: restore(&world).unwrap(),
+    };
+    (world, task)
+}
+
+fn delete(world: &World, task: &DeleteUnit, rehash: bool) -> Result<(), Failure> {
+    let units = std::slice::from_ref(task);
+    world.run(|_| {}, |engine| engine.delete_archive(units, rehash))
+}
+
+fn delete_by_hand(world: &World) -> Result<Vec<String>, Failure> {
+    world.run(
+        |_| {},
+        |engine| {
+            let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+            let differ = plan.differ.iter().map(|p| p.as_str().to_owned()).collect();
+            engine.delete(plan)?;
+            Ok(differ)
+        },
+    )
+}
+
+/// The movie is in the library as it was at the start, to the nanosecond.
+fn assert_back(world: &World) {
+    let original = files(&World::with_movie().library(""));
+    assert_eq!(files(&world.library("")), original);
+}
+
+fn assert_disk_is_empty(world: &World) {
+    let left: Vec<_> = tree(&world.disk("")).into_keys().collect();
+    assert_eq!(left, [MARK, "movies"]);
+}
+
+#[test]
+fn there_and_back_leaves_the_same_tree() {
+    let world = World::with_movie();
+    world.put(&format!("{SEASON}/Show - S01E01.mkv"), "first episode");
+    world.put(&format!("{SEASON}/Show - S01E01.es.srt"), "its subtitle");
+    let before = tree(&world.library(""));
+
+    let tasks = [clean_task(&world, MOVIE), clean_task(&world, SEASON)];
+    for path in before.keys().filter(|p| p.ends_with(".mkv")) {
+        fs::remove_file(world.library(path)).unwrap();
+    }
+    clean(&world, &tasks).unwrap();
+    assert_eq!(
+        tree(&world.library("")).into_keys().collect::<Vec<_>>(),
+        ["movies", "tv"]
+    );
+
+    let units = [
+        UnitRef { unit: unit(MOVIE) },
+        UnitRef { unit: unit(SEASON) },
+    ];
+    let back = world
+        .run(|_| {}, |engine| engine.restore_copy(5, &units))
+        .unwrap();
+    assert!(
+        back.iter()
+            .flat_map(|u| &u.files)
+            .all(|f| f.sha256.is_some())
+    );
+    // Contents, names and dates of every file, and nothing else.
+    assert_eq!(tree(&world.library("")), before);
+    for (name, file) in &before {
+        let mode = fs::metadata(world.library(name)).unwrap().mode() & 0o7777;
+        // Those of the agent, for what it created: the folders at the top were there.
+        if file.is_some() {
+            assert_eq!(mode, 0o664, "{name}");
+        } else if name.contains('/') {
+            assert_eq!(mode, 0o2775, "{name}");
+        }
+    }
+
+    let tasks: Vec<_> = back
+        .into_iter()
+        .map(|u| DeleteUnit {
+            unit: u.unit,
+            tracked: u
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|p| p.as_str().ends_with(".mkv"))
+                .collect(),
+            files: u.files,
+        })
+        .collect();
+    world
+        .run(|_| {}, |engine| engine.delete_archive(&tasks, true))
+        .unwrap();
+    let left: Vec<_> = tree(&world.disk("")).into_keys().collect();
+    assert_eq!(left, [MARK, "movies", "tv"]);
+    assert_eq!(tree(&world.library("")), before);
+}
+
+#[test]
+fn only_a_released_copy_comes_back() {
+    let world = World::with_movie();
+    world.archive().unwrap();
+    fs::remove_file(world.library(SUBTITLE)).unwrap();
+    let before = tree(&world.library(""));
+    assert_fails(restore(&world), ErrorCode::Conflict);
+    assert_eq!(tree(&world.library("")), before);
+    let nothing = world.run(|_| {}, |engine| engine.restore(5, &unit("movies/Never")));
+    assert_fails(nothing, ErrorCode::Changed);
+}
+
+#[test]
+fn restoring_writes_over_nothing() {
+    let world = released();
+    // Another file under one of the names: nothing at all is written.
+    world.put(VIDEO_FILE, "downloaded again, another cut");
+    let before = tree(&world.library(""));
+    assert_fails(restore(&world), ErrorCode::Conflict);
+    assert_eq!(tree(&world.library("")), before);
+    // Of the same size, so that only the content tells them apart.
+    world.put(VIDEO_FILE, "thirty bytes of a short VIDEO.");
+    assert_fails(restore(&world), ErrorCode::Conflict);
+    assert_eq!(files(&world.library("")).len(), 1);
+}
+
+#[test]
+fn a_file_that_is_already_there_is_not_sent_again() {
+    let world = released();
+    world.put(VIDEO_FILE, MOVIE_FILES[0].1);
+    // Same content, another date: it is sent, because only `commit` dates a file.
+    world.put(SUBTITLE, MOVIE_FILES[1].1);
+    date(&world.library(SUBTITLE), 1);
+    let inodes = [VIDEO_FILE, SUBTITLE].map(|f| fs::metadata(world.library(f)).unwrap().ino());
+    restore(&world).unwrap();
+    assert_back(&world);
+    let after = [VIDEO_FILE, SUBTITLE].map(|f| fs::metadata(world.library(f)).unwrap().ino());
+    assert_eq!(after, inodes);
+}
+
+#[test]
+fn a_byte_changed_on_the_disk_is_noticed_when_restoring() {
+    let world = released();
+    rewrite(
+        &world.disk(VIDEO_FILE),
+        "thirty bytes of a short videO.",
+        true,
+    );
+    let message = assert_fails(restore(&world), ErrorCode::HashMismatch);
+    assert!(message.contains("Film (2001).mkv"), "{message}");
+    // Nothing under that name, and no temporary either.
+    assert!(!world.library(VIDEO_FILE).exists());
+    assert!(!tree(&world.library("")).keys().any(|n| n.contains(".tmp")));
+    let disk = Disk::open(&world.disk(""), &world.id).unwrap();
+    let found = verify(&disk, &unit(MOVIE)).unwrap();
+    assert_eq!(found.problems, ["Film (2001).mkv: has another content"]);
+
+    // A file that is shorter or gone is noticed before anything is written.
+    drop(disk);
+    let world = released();
+    fs::remove_file(world.disk(SUBTITLE)).unwrap();
+    assert_fails(restore(&world), ErrorCode::Changed);
+    assert_eq!(files(&world.library("")), BTreeMap::new());
+}
+
+#[test]
+fn a_temporary_in_the_library_is_continued_or_written_again() {
+    let video = MOVIE_FILES[0].1;
+    for (left, blocks_saved) in [(&video[..12], 3), ("not the video at all", 0)] {
+        let world = released();
+        let temp = temporary(5, VIDEO_FILE);
+        fs::create_dir_all(world.library(MOVIE)).unwrap();
+        fs::write(world.library(&temp), left).unwrap();
+        // One of another job goes.
+        fs::write(world.library(&temporary(9, VIDEO_FILE)), "stale").unwrap();
+        let count = |world: &World| {
+            let seen = Rc::new(Cell::new(0));
+            let counter = seen.clone();
+            let hook = move |name| counter.set(counter.get() + usize::from(name == "block"));
+            world
+                .run(hook, |engine| engine.restore(5, &unit(MOVIE)))
+                .unwrap();
+            seen.get()
+        };
+        let all = count(&released());
+        let sent = count(&world);
+        if blocks_saved > 0 {
+            assert_eq!(sent, all - blocks_saved);
+        } else {
+            // Continued from there, found wrong, and written again from the start.
+            assert!(sent > all, "{sent} {all}");
+        }
+        assert_back(&world);
+    }
+}
+
+#[test]
+fn nothing_is_restored_without_room_for_it() {
+    let world = released();
+    let result = world.run(
+        |_| {},
+        |engine| {
+            engine.settings.library_reserve = u64::MAX;
+            engine.restore(5, &unit(MOVIE))
+        },
+    );
+    assert_fails(result, ErrorCode::NoSpace);
+    assert_eq!(files(&world.library("")), BTreeMap::new());
+}
+
+#[test]
+fn restoring_killed_at_any_step_ends_well_when_repeated() {
+    cut_everywhere(
+        || (released(), ()),
+        |engine, ()| engine.restore(5, &unit(MOVIE)).map(drop),
+        |world| {
+            assert_back(world);
+            assert!(!tree(&world.library("")).keys().any(|n| n.contains(".tmp")));
+            assert_eq!(world.manifest().status, ManifestStatus::Released);
+        },
+    );
+}
+
+#[test]
+fn deleting_the_copy_killed_at_any_step_ends_well_when_repeated() {
+    cut_everywhere(
+        restored,
+        |engine, task| engine.delete_archive(std::slice::from_ref(task), true),
+        |world| {
+            assert_disk_is_empty(world);
+            assert_back(world);
+        },
+    );
+}
+
+type SpoilDelete = fn(&World, &mut DeleteUnit);
+
+#[test]
+fn a_copy_is_kept_unless_the_library_has_every_video() {
+    let spoils: [(&str, SpoilDelete); 6] = [
+        ("video gone", |w, _| {
+            fs::remove_file(w.library(VIDEO_FILE)).unwrap()
+        }),
+        ("video of another size", |w, _| {
+            rewrite(&w.library(VIDEO_FILE), "other", true);
+        }),
+        ("video of another date", |w, _| {
+            date(&w.library(VIDEO_FILE), 1)
+        }),
+        // The confirmation has to be of what is there.
+        ("nothing confirmed", |_, task| task.files.clear()),
+        ("video replaced after the confirmation", |w, _| {
+            replace(&w.library(VIDEO_FILE));
+        }),
+        ("subtitle changed after the confirmation", |w, _| {
+            rewrite(&w.library(SUBTITLE), "Bazarr's new one", false);
+        }),
+    ];
+    for (name, spoil) in spoils {
+        let (world, mut task) = restored();
+        spoil(&world, &mut task);
+        let before = tree(&world.disk(""));
+        assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+        assert_eq!(tree(&world.disk("")), before, "{name}");
+    }
+}
+
+#[test]
+fn a_subtitle_that_changed_before_the_confirmation_does_not_stop_it() {
+    for gone in [false, true] {
+        let (world, mut task) = restored();
+        if gone {
+            fs::remove_file(world.library(SUBTITLE)).unwrap();
+        } else {
+            rewrite(&world.library(SUBTITLE), "Bazarr's new one", false);
+        }
+        task.files = world
+            .run(
+                |_| {},
+                |engine| inspect(engine.library, &[UnitRef { unit: unit(MOVIE) }]),
+            )
+            .unwrap()
+            .remove(0)
+            .files;
+        delete(&world, &task, true).unwrap();
+        assert_disk_is_empty(&world);
+    }
+    // By hand it is listed, to be shown before the confirmation.
+    let (world, _) = restored();
+    fs::remove_file(world.library(SUBTITLE)).unwrap();
+    assert_eq!(delete_by_hand(&world).unwrap(), ["Film (2001).es.srt"]);
+}
+
+#[test]
+fn a_video_is_one_for_the_manifest_or_for_the_app() {
+    // Neither calls it a video: then every file has to be there.
+    let world = World::new();
+    world.put("movies/Film (2001)/film.unknown", "a video by another name");
+    world.archive().unwrap();
+    assert_eq!(delete_by_hand(&world), Ok(Vec::new()));
+    world.archive().unwrap();
+    fs::remove_file(world.library("movies/Film (2001)/film.unknown")).unwrap();
+    assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+    assert!(world.disk("movies/Film (2001)/film.unknown").exists());
+
+    // The app knows the subtitle as one, the manifest does not.
+    let (world, mut task) = restored();
+    task.tracked.push(rel("Film (2001).es.srt").unwrap());
+    fs::remove_file(world.library(SUBTITLE)).unwrap();
+    task.files
+        .retain(|f| f.path.as_str() != "Film (2001).es.srt");
+    assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+}
+
+#[test]
+fn reading_the_library_again_finds_what_size_and_date_do_not() {
+    for (path, content) in [
+        (VIDEO_FILE, "thirty bytes of a short videO."),
+        // Not a video, but it looks untouched and is not.
+        (SUBTITLE, "a subtitlE"),
+    ] {
+        let (world, task) = restored();
+        rewrite(&world.library(path), content, true);
+        let before = tree(&world.disk(""));
+        assert_fails(delete(&world, &task, true), ErrorCode::Changed);
+        assert_fails(delete_by_hand(&world), ErrorCode::Changed);
+        assert_eq!(tree(&world.disk("")), before, "{path}");
+        // Without reading it, the same size and date pass.
+        delete(&world, &task, false).unwrap();
+    }
+}
+
+#[test]
+fn a_file_on_the_disk_that_is_not_of_the_copy_stays() {
+    let (world, task) = restored();
+    let stranger = "movies/Film (2001)/Extras/added on the disk.txt";
+    fs::write(world.disk(stranger), "theirs").unwrap();
+    delete(&world, &task, false).unwrap();
+    let left: Vec<_> = tree(&world.disk("")).into_keys().collect();
+    assert_eq!(
+        left,
+        [
+            MARK,
+            "movies",
+            "movies/Film (2001)",
+            "movies/Film (2001)/Extras",
+            stranger
+        ]
+    );
+    // There is no manifest any more, and there are files: nothing else is touched.
+    assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+    assert!(world.disk(stranger).exists());
+}
+
+#[test]
+fn a_copy_that_is_not_as_recorded_is_not_deleted() {
+    let (world, task) = restored();
+    rewrite(&world.disk(SUBTITLE), "somebody wrote here", false);
+    let before = tree(&world.disk(""));
+    assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn a_temporary_next_to_a_file_that_is_already_there_goes() {
+    let world = World::with_movie();
+    world.archive().unwrap();
+    fs::write(world.disk(&temporary(0, VIDEO_FILE)), "left behind").unwrap();
+    world.archive().unwrap();
+    assert_archived(&world);
+    assert!(!tree(&world.disk("")).keys().any(|n| n.contains(".tmp")));
+}
+
+#[test]
+fn only_what_was_checked_and_shown_is_deleted() {
+    let (world, _) = restored();
+    let subtitle = world.disk(SUBTITLE);
+    fs::remove_file(&subtitle).unwrap();
+    let appeared = subtitle.clone();
+    world
+        .run(
+            |_| {},
+            move |engine| {
+                let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+                assert_eq!(plan.delete.len(), MOVIE_FILES.len() - 1);
+                // Something shows up under one of the names while the user reads the list.
+                fs::write(&appeared, "not on the list").unwrap();
+                engine.delete(plan)
+            },
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&subtitle).unwrap(), "not on the list");
+}
+
+#[test]
+fn a_copy_that_is_gone_is_already_deleted() {
+    let (world, task) = restored();
+    delete(&world, &task, false).unwrap();
+    delete(&world, &task, false).unwrap();
+    assert_eq!(delete_by_hand(&world), Ok(Vec::new()));
+    assert_disk_is_empty(&world);
+}
+
+#[test]
+fn a_verified_copy_can_be_discarded() {
+    let world = World::with_movie();
+    world.archive().unwrap();
+    let before = tree(&world.library(""));
+    delete_by_hand(&world).unwrap();
+    assert_disk_is_empty(&world);
+    assert_eq!(tree(&world.library("")), before);
+}
+
+#[test]
+fn every_unit_is_checked_before_any_copy_is_deleted() {
+    let (world, movie) = restored();
+    world.put(&format!("{SEASON}/e1.mkv"), "episode");
+    let files = clean_task(&world, SEASON).files;
+    let season = DeleteUnit {
+        unit: unit(SEASON),
+        tracked: Vec::new(),
+        files,
+    };
+    fs::remove_file(world.library(&format!("{SEASON}/e1.mkv"))).unwrap();
+    let before = tree(&world.disk(""));
+    let result = world.run(
+        |_| {},
+        |engine| engine.delete_archive(&[movie, season], false),
+    );
+    assert_fails(result, ErrorCode::Changed);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn without_the_disk_nothing_comes_back_or_goes() {
+    let world = released();
+    let mark = world.disk(MARK);
+    let pull = move |name| {
+        if name == "block" {
+            let _ = fs::remove_file(&mark);
+        }
+    };
+    let result = world.run(pull, |engine| engine.restore(5, &unit(MOVIE)));
+    assert_fails(result, ErrorCode::DiskMissing);
+    assert!(
+        files(&world.library(""))
+            .keys()
+            .all(|n| n.ends_with(".tmp"))
+    );
+
+    let (world, task) = restored();
+    let mark = world.disk(MARK);
+    let pull = move |name| {
+        if name == "deleted" {
+            let _ = fs::remove_file(&mark);
+        }
+    };
+    let result = world.run(pull, |engine| engine.delete_archive(&[task], false));
+    assert_fails(result, ErrorCode::DiskMissing);
+    // One file went before the mark did.
+    assert_eq!(files(&world.disk("")).len(), MOVIE_FILES.len() - 1);
+    assert_fails(restore(&world), ErrorCode::DiskMissing);
 }

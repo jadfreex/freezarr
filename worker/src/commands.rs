@@ -128,6 +128,52 @@ pub fn clean_source(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn restore(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
+    let config = config::load(config)?;
+    let disk = ready_disk(&config)?;
+    let mut library = Library::spawn(&config.library.command)?;
+    let settings = Settings::new(&config);
+    let restored = Engine::new(&disk, &mut library, settings).restore(0, unit)?;
+    println!(
+        "Restored and verified: {}. The copy is still on the disk.",
+        total(&restored)
+    );
+    Ok(())
+}
+
+pub fn delete_archive(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
+    require_terminal()?;
+    let config = config::load(config)?;
+    let disk = ready_disk(&config)?;
+    let mut library = Library::spawn(&config.library.command)?;
+    let mut engine = Engine::new(&disk, &mut library, Settings::new(&config));
+    let plan = engine.plan_delete_by_hand(unit)?;
+
+    if plan.is_done() {
+        println!("There is no copy to delete.");
+        return Ok(engine.delete(plan)?);
+    }
+    println!("These files will be deleted from the disk:");
+    for file in &plan.delete {
+        let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+        println!("{:>10}  {}", gb(file.size), shown(&path));
+    }
+    if !plan.differ.is_empty() {
+        println!("The library does not have these as they were copied:");
+        for path in &plan.differ {
+            println!("  {}", shown(path.as_str()));
+        }
+    }
+    println!(
+        "Warning: this cannot tell whether Sonarr or Radarr recognize what is in the library."
+    );
+    confirm(unit)?;
+
+    engine.delete(plan)?;
+    println!("Deleted from the disk.");
+    Ok(())
+}
+
 /// What deletes asks for the name of the unit at a terminal. No option skips it.
 fn require_terminal() -> anyhow::Result<()> {
     anyhow::ensure!(

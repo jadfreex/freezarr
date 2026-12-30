@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::fs::Permissions;
+use std::fs::{File, Permissions};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,7 +23,7 @@ use crate::protocol::manifest::{
     Ids, Manifest, ManifestFile, ManifestStatus, Monitoring, SchemaVersion, UnitKind,
 };
 use crate::protocol::web::{
-    CleanUnit, CopyUnit, ErrorCode, FileInfo, SourceUnit, UnitFiles, UnitMeta, UnitRef,
+    CleanUnit, CopyUnit, DeleteUnit, ErrorCode, FileInfo, SourceUnit, UnitFiles, UnitMeta, UnitRef,
 };
 use crate::protocol::{RelPath, UnitPath};
 
@@ -37,6 +37,26 @@ pub struct CleanPlan {
     manifest: Manifest,
 }
 
+/// What [`Engine::delete`] is going to do, once everything has been checked.
+pub struct DeletePlan {
+    unit: UnitPath,
+    /// The files to delete from the disk. None if the copy is already gone.
+    pub delete: Vec<ManifestFile>,
+    /// Files of the copy that the library does not have as they were copied. They do not stop
+    /// the deletion, and go with the copy.
+    pub differ: Vec<RelPath>,
+    manifest: Option<Manifest>,
+    /// The files of the library that the checks looked at, as they were then.
+    seen: Vec<FileInfo>,
+}
+
+impl DeletePlan {
+    /// There is no manifest: at most some empty folders are left.
+    pub fn is_done(&self) -> bool {
+        self.manifest.is_none()
+    }
+}
+
 /// What `archive` by hand takes for a video, in lower or upper case.
 const VIDEO: &[&str] = &[
     "3gp", "asf", "avi", "divx", "dvr-ms", "f4v", "flv", "img", "iso", "m2ts", "m2v", "m4v",
@@ -47,6 +67,8 @@ const VIDEO: &[&str] = &[
 pub struct Settings {
     /// Bytes to leave free on the disk.
     pub disk_reserve: u64,
+    /// Bytes to leave free in the library.
+    pub library_reserve: u64,
     /// Bytes a second, 0 for no limit.
     pub bandwidth: u64,
     /// How much is moved at a time.
@@ -57,6 +79,7 @@ impl Settings {
     pub fn new(config: &Config) -> Self {
         Self {
             disk_reserve: config.archive.min_free_gib.saturating_mul(1 << 30),
+            library_reserve: config.library_limits.min_free_gib.saturating_mul(1 << 30),
             bandwidth: config.library.bandwidth_mib_s.saturating_mul(1 << 20),
             block: MAX_BODY,
         }
@@ -208,7 +231,7 @@ impl<'a> Engine<'a> {
             self.disk.check()?;
             eprintln!("copying {} ({})", shown(path), gb(file.size));
             let sha256 = self
-                .copy_file(path, temp, file, *resume)
+                .copy_file(unit, path, temp, file, *resume)
                 .map_err(|e| e.at(path))?;
             records.push(ManifestFile {
                 path: file.path.clone(),
@@ -270,6 +293,7 @@ impl<'a> Engine<'a> {
     /// Copies one file from the library to its final name on the disk.
     fn copy_file(
         &mut self,
+        unit: &UnitPath,
         path: &str,
         temp: &str,
         file: &FileInfo,
@@ -279,7 +303,9 @@ impl<'a> Engine<'a> {
         let modified = system_time(&file.mtime_ns)?;
         // From an earlier attempt or an earlier copy.
         if self.disk.metadata(path)?.is_some() {
-            return self.reuse(&source, path, file.size, modified);
+            let sha256 = self.reuse(&source, path, file.size, modified)?;
+            self.disk.remove_file(temp)?;
+            return Ok(sha256);
         }
         if let Some((folder, _)) = path.rsplit_once('/') {
             self.disk.mkdir(folder)?;
@@ -296,7 +322,11 @@ impl<'a> Engine<'a> {
                 break received;
             }
             self.disk.remove_file(temp)?;
-            self.require_unchanged(&source, file)?;
+            // A copy that does not match may be of a file that is no longer the listed one.
+            let now = library_files(self.library, unit)?;
+            if !now.iter().any(|f| same_file(f, file)) {
+                return Err(changed("it changed while it was being copied"));
+            }
             if retried {
                 return Err(Failure::new(
                     ErrorCode::HashMismatch,
@@ -319,18 +349,6 @@ impl<'a> Engine<'a> {
         }
         self.step("renamed");
         Ok(sha256)
-    }
-
-    /// A copy that does not match may be of a file that is no longer the one that was listed.
-    fn require_unchanged(&mut self, source: &RelPath, file: &FileInfo) -> Result<(), Failure> {
-        let folder = source.as_str().strip_suffix(file.path.as_str());
-        let folder = rel(folder.and_then(|f| f.strip_suffix('/')).unwrap_or_default())?;
-        let now = self.library.list(&folder)?;
-        if now.iter().any(|f| same_file(f, file)) {
-            Ok(())
-        } else {
-            Err(changed("it changed while it was being copied"))
-        }
     }
 
     /// Reads a file of the library into a temporary of the disk and returns the SHA-256 of what
@@ -622,6 +640,335 @@ impl<'a> Engine<'a> {
         left.iter()
             .map(|f| rel(&format!("{}/{}", unit.as_str(), f.path.as_str())))
             .collect()
+    }
+
+    /// The web's `restore_copy`. Each file comes back with the SHA-256 it was verified with.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
+    pub fn restore_copy(&mut self, job: u64, units: &[UnitRef]) -> Result<Vec<UnitFiles>, Failure> {
+        let mut done = Vec::new();
+        for UnitRef { unit } in units {
+            done.push(UnitFiles {
+                unit: unit.clone(),
+                files: self.restore(job, unit)?,
+            });
+        }
+        Ok(done)
+    }
+
+    /// Brings one unit back to the library. The copy stays on the disk.
+    pub fn restore(&mut self, job: u64, unit: &UnitPath) -> Result<Vec<FileInfo>, Failure> {
+        require_unit(unit)?;
+        let result = self.restore_unit(job, unit);
+        self.blame_disk(result)
+    }
+
+    fn restore_unit(&mut self, job: u64, unit: &UnitPath) -> Result<Vec<FileInfo>, Failure> {
+        self.disk.check()?;
+        let manifest = recorded(self.disk, unit)?;
+        if manifest.status != ManifestStatus::Released {
+            return Err(conflict(format!(
+                "{} was never released: the original may still be in the library. \
+                 clean-source releases it, delete-archive removes the copy",
+                unit.as_str()
+            )));
+        }
+        // With its temporaries: they say how far an earlier attempt got.
+        let listing = self.library.list(&rel(unit.as_str())?)?;
+        let full = |path: &RelPath| format!("{}/{}", unit.as_str(), path.as_str());
+        self.step("listed");
+
+        // Nothing is written until every destination has been looked at. Each pending file
+        // with its path, the same on both sides, its temporary and what that one holds already.
+        let mut pending = Vec::new();
+        for record in &manifest.files {
+            let path = full(&record.path);
+            if let Some(there) = listing.iter().find(|f| f.path == record.path) {
+                if there.size != record.size || self.library.hash(&rel(&path)?)? != record.sha256 {
+                    return Err(conflict("the library has another file under this name").at(&path));
+                }
+                if there.mtime_ns == record.mtime_ns {
+                    continue;
+                }
+            }
+            self.require_on_disk(&path, record)?;
+            let temp = temporary(job, &path);
+            let kept = listing
+                .iter()
+                .find(|f| full(&f.path) == temp)
+                .map_or(0, |f| f.size);
+            let kept = if kept <= record.size { kept } else { 0 };
+            pending.push((record, path, temp, kept));
+        }
+        for file in &listing {
+            let path = full(&file.path);
+            if is_temp_name(name_of(&path)) && !pending.iter().any(|p| p.2 == path) {
+                self.library.remove(&rel(&path)?, file)?;
+            }
+        }
+
+        if !pending.is_empty() {
+            let missing = pending
+                .iter()
+                .fold(0_u64, |sum, p| sum.saturating_add(p.0.size - p.3));
+            let free = self.library.space(&rel(unit.as_str())?)?;
+            require_space("the library", free, missing, self.settings.library_reserve)?;
+        }
+        for (record, path, temp, kept) in &pending {
+            self.disk.check()?;
+            eprintln!("restoring {} ({})", shown(path), gb(record.size));
+            if let Some((folder, _)) = path.rsplit_once('/') {
+                self.library.mkdir(&rel(folder)?)?;
+            }
+            self.upload(path, temp, record, *kept)
+                .map_err(|e| e.at(path))?;
+        }
+
+        let now = library_files(self.library, unit)?;
+        manifest
+            .files
+            .iter()
+            .map(|record| {
+                now.iter()
+                    .find(|f| {
+                        (&f.path, f.size, &f.mtime_ns)
+                            == (&record.path, record.size, &record.mtime_ns)
+                    })
+                    .map(|f| FileInfo {
+                        sha256: Some(record.sha256.clone()),
+                        ..f.clone()
+                    })
+                    .ok_or_else(|| changed("it is not as it was restored").at(&full(&record.path)))
+            })
+            .collect()
+    }
+
+    /// One file from the disk to the library, where `commit` reads it again and compares it
+    /// with the manifest: damage on the disk shows there.
+    fn upload(
+        &mut self,
+        path: &str,
+        temp: &str,
+        record: &ManifestFile,
+        kept: u64,
+    ) -> Result<(), Failure> {
+        let (destination, temp) = (rel(path)?, rel(temp)?);
+        let source = self.disk.open_file(path)?;
+        let mut offset = kept;
+        let mut retried = false;
+        loop {
+            self.send(&source, &temp, offset, record.size)?;
+            self.step("sent");
+            self.disk.check()?;
+            let committed = self.library.commit(
+                &temp,
+                &destination,
+                record.size,
+                &record.sha256,
+                &record.mtime_ns,
+            );
+            match committed {
+                Ok(()) => break,
+                Err(e) if e.code == ErrorCode::HashMismatch && !retried => {
+                    (offset, retried) = (0, true);
+                }
+                Err(e) => {
+                    // What did not match twice is not the file: there is nothing to keep.
+                    if e.code == ErrorCode::HashMismatch {
+                        self.discard(&temp)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.step("committed");
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        source: &File,
+        temp: &RelPath,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), Failure> {
+        // An empty file has no block that would create it.
+        if size == 0 {
+            return self.library.write(temp, 0, &[]);
+        }
+        let mut block = vec![0; self.settings.block];
+        let (mut done, started) = (offset, Instant::now());
+        while done < size {
+            self.disk.check()?;
+            let rest = usize::try_from(size - done).unwrap_or(usize::MAX);
+            let len = rest.min(block.len());
+            source.read_exact_at(&mut block[..len], done)?;
+            self.library.write(temp, done, &block[..len])?;
+            done += len as u64;
+            self.step("block");
+            thread::sleep(pause(
+                done - offset,
+                started.elapsed(),
+                self.settings.bandwidth,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deletes a temporary of the library, as it is listed now.
+    fn discard(&mut self, temp: &RelPath) -> Result<(), Failure> {
+        let Some((folder, name)) = temp.as_str().rsplit_once('/') else {
+            return Ok(());
+        };
+        let listing = self.library.list(&rel(folder)?)?;
+        if let Some(file) = listing.iter().find(|f| f.path.as_str() == name) {
+            self.library.remove(temp, file)?;
+        }
+        Ok(())
+    }
+
+    /// The web's `delete_archive`: checks every unit, and then deletes the copies.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
+    pub fn delete_archive(&mut self, units: &[DeleteUnit], rehash: bool) -> Result<(), Failure> {
+        let mut plans = Vec::new();
+        for DeleteUnit {
+            unit,
+            tracked,
+            files,
+        } in units
+        {
+            let plan = self.check_delete(unit, tracked, files, rehash);
+            plans.push(self.blame_disk(plan)?);
+        }
+        for plan in plans {
+            self.delete(plan)?;
+        }
+        Ok(())
+    }
+
+    /// Without the web there is no saying what Sonarr or Radarr know: the library is compared
+    /// with the manifest, and read again.
+    pub fn plan_delete_by_hand(&mut self, unit: &UnitPath) -> Result<DeletePlan, Failure> {
+        require_unit(unit)?;
+        let plan = library_files(self.library, unit)
+            .and_then(|listing| self.check_delete(unit, &[], &listing, true));
+        self.blame_disk(plan)
+    }
+
+    /// Everything that has to hold before a copy is deleted. `confirmed` is what the library
+    /// held when the user was asked, and `tracked` what the app takes for videos.
+    fn check_delete(
+        &mut self,
+        unit: &UnitPath,
+        tracked: &[RelPath],
+        confirmed: &[FileInfo],
+        rehash: bool,
+    ) -> Result<DeletePlan, Failure> {
+        require_unit(unit)?;
+        self.disk.check()?;
+        let mut plan = DeletePlan {
+            unit: unit.clone(),
+            delete: Vec::new(),
+            differ: Vec::new(),
+            manifest: None,
+            seen: Vec::new(),
+        };
+        let full = |path: &RelPath| format!("{}/{}", unit.as_str(), path.as_str());
+        let Some(manifest) = self.disk.manifest(unit)? else {
+            // All that a deletion that was cut can leave behind is empty folders.
+            let left = self.disk.list(unit.as_str())?;
+            if left.iter().any(|f| !is_temp_name(name_of(f.path.as_str()))) {
+                return Err(changed("it has files on the disk and no manifest").at(unit.as_str()));
+            }
+            return Ok(plan);
+        };
+        let listing = library_files(self.library, unit)?;
+        let now = |path: &RelPath| listing.iter().find(|f| f.path == *path);
+        let as_recorded = |record: &ManifestFile| {
+            now(&record.path).filter(|f| (f.size, &f.mtime_ns) == (record.size, &record.mtime_ns))
+        };
+
+        // Every video of the copy is in the library as it was. A copy without a known
+        // video asks it of every file.
+        let is_video = |r: &ManifestFile| r.tracked || tracked.contains(&r.path);
+        let any_video = manifest.files.iter().any(is_video);
+        for record in manifest.files.iter().filter(|r| !any_video || is_video(r)) {
+            let there = as_recorded(record).ok_or_else(|| {
+                changed("the library does not have it as it was archived").at(&full(&record.path))
+            })?;
+            if !confirmed.iter().any(|f| same_file(f, there)) {
+                return Err(changed("it was not confirmed").at(&full(&record.path)));
+            }
+        }
+        // The rest may differ, but not from what the user was shown.
+        for file in confirmed {
+            if manifest.files.iter().all(|r| r.path != file.path) {
+                continue;
+            }
+            if !now(&file.path).is_some_and(|f| same_file(f, file)) {
+                return Err(changed("it changed after the confirmation").at(&full(&file.path)));
+            }
+        }
+        for record in &manifest.files {
+            let path = full(&record.path);
+            match as_recorded(record) {
+                Some(_) if rehash && self.library.hash(&rel(&path)?)? != record.sha256 => {
+                    return Err(changed("the library has another content now").at(&path));
+                }
+                Some(_) => {}
+                None => plan.differ.push(record.path.clone()),
+            }
+            // Only what was copied is deleted.
+            let Some(copy) = self.disk.metadata(&path)? else {
+                continue;
+            };
+            if !copy.is_file()
+                || (copy.len(), mtime_ns(&copy)) != (record.size, record.mtime_ns.clone())
+            {
+                return Err(changed("the copy on the disk is not as recorded").at(&path));
+            }
+            plan.delete.push(record.clone());
+        }
+        plan.seen = listing
+            .iter()
+            .filter(|f| manifest.files.iter().any(|r| r.path == f.path))
+            .cloned()
+            .collect();
+        plan.manifest = Some(manifest);
+        Ok(plan)
+    }
+
+    /// Deletes a copy that was checked: the files, then the manifest and then the
+    /// folders that are empty. Repeated after a cut, it ends the work.
+    pub fn delete(&mut self, plan: DeletePlan) -> Result<(), Failure> {
+        let result = self.delete_copy(plan);
+        self.blame_disk(result)
+    }
+
+    fn delete_copy(&mut self, plan: DeletePlan) -> Result<(), Failure> {
+        let unit = plan.unit.as_str();
+        self.disk.check()?;
+        if !plan.is_done() {
+            // By hand, the user has been asked since the checks.
+            let listing = library_files(self.library, &plan.unit)?;
+            for seen in &plan.seen {
+                if !listing.iter().any(|f| same_file(f, seen)) {
+                    return Err(changed("it changed after it was checked").at(seen.path.as_str()));
+                }
+            }
+            for record in &plan.delete {
+                self.disk.check()?;
+                let path = format!("{unit}/{}", record.path.as_str());
+                self.disk.remove_file(&path)?;
+                self.step("deleted");
+            }
+            self.disk.check()?;
+            self.disk.remove_file(&format!("{unit}/{MANIFEST}"))?;
+            self.step("forgotten");
+        }
+        self.disk.remove_temporaries(unit, &[])?;
+        self.disk.prune(&plan.unit)?;
+        self.step("pruned");
+        Ok(())
     }
 
     /// An error while the disk is gone is the disk being gone.

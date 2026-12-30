@@ -16,7 +16,6 @@ pub struct Config {
     pub library: Library,
     pub archive: Archive,
     #[serde(default)]
-    #[allow(dead_code, reason = "for the engine")]
     pub library_limits: LibraryLimits,
     /// Only the daemon needs it, like the two sections below.
     pub web: Option<Web>,
@@ -53,7 +52,6 @@ pub struct Archive {
 pub struct LibraryLimits {
     /// What stays free in the library when something comes back.
     #[serde(default = "ten")]
-    #[allow(dead_code, reason = "for the engine")]
     pub min_free_gib: u64,
 }
 

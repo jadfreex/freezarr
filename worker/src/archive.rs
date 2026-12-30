@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::fsroot::{Failure, Renamed, Root, stat_at};
 use crate::hash::{hash_from_disk, hex};
 use crate::protocol::UnitPath;
-use crate::protocol::agent::is_temp_name;
+use crate::protocol::agent::{RmdirOutcome, is_temp_name};
 use crate::protocol::manifest::Manifest;
 use crate::protocol::web::{ErrorCode, FileInfo, UnreadableManifest};
 
@@ -137,6 +137,35 @@ impl Disk {
             let name = path.rsplit('/').next().unwrap_or(&path);
             if is_temp_name(name) && !keep.contains(&path) {
                 self.remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the empty folders of a unit, the unit and, above it, what is left empty short of
+    /// the folders at the top of the disk.
+    pub fn prune(&self, unit: &UnitPath) -> Result<(), Failure> {
+        if self.metadata(unit.as_str())?.is_some_and(|m| m.is_dir()) {
+            self.prune_inside(unit.as_str())?;
+        }
+        let mut folder = unit.as_str();
+        while let Some((above, _)) = folder.rsplit_once('/') {
+            if self.root.rmdir_empty(folder)? == RmdirOutcome::NotEmpty {
+                break;
+            }
+            folder = above;
+        }
+        Ok(())
+    }
+
+    fn prune_inside(&self, dir: &str) -> Result<(), Failure> {
+        for (name, metadata) in self.root.entries(dir)? {
+            if let Some(name) = name.to_str()
+                && metadata.is_dir()
+            {
+                let child = format!("{dir}/{name}");
+                self.prune_inside(&child)?;
+                self.root.rmdir_empty(&child)?;
             }
         }
         Ok(())

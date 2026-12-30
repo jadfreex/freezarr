@@ -113,6 +113,56 @@ fn clean_source_is_confirmed_by_typing_the_name_at_a_terminal() {
 }
 
 #[test]
+fn the_whole_way_and_back_leaves_the_library_as_it_was() {
+    let install = with_movie();
+    let original = files(&install.library(""));
+    install.ok(&["archive", MOVIE]);
+    fs::remove_file(install.library(&video())).unwrap();
+    let typed = format!("{MOVIE}\n");
+    succeeded(install.at_a_terminal(&["clean-source", MOVIE], &typed));
+    assert_eq!(files(&install.library("")), []);
+
+    let restored = install.ok(&["restore", MOVIE]);
+    assert!(restored.contains("2 files") && restored.contains("still on the disk"));
+    // Contents, names and dates.
+    assert_eq!(files(&install.library("")), original);
+
+    let copy = files(&install.disk(""));
+    let said = failed(install.run(&["delete-archive", MOVIE]));
+    assert!(said.contains("terminal"), "{said}");
+    failed(install.at_a_terminal(&["delete-archive", "--yes", MOVIE], ""));
+    let said = failed(install.at_a_terminal(&["delete-archive", MOVIE], "yes\n"));
+    assert!(said.contains("nothing was deleted"), "{said}");
+    assert_eq!(files(&install.disk("")), copy);
+
+    let screen = succeeded(install.at_a_terminal(&["delete-archive", MOVIE], &typed));
+    for shown in [&video(), &subtitle(), "Sonarr or Radarr"] {
+        assert!(screen.contains(shown), "{shown} in {screen}");
+    }
+    assert_eq!(fs::read_dir(install.disk("movies")).unwrap().count(), 0);
+    assert_eq!(files(&install.library("")), original);
+    assert!(install.ok(&["list"]).contains("Nothing is archived"));
+}
+
+#[test]
+fn a_byte_changed_on_the_disk_is_found_by_verify_and_by_restore() {
+    let install = with_movie();
+    install.ok(&["archive", MOVIE]);
+    fs::remove_file(install.library(&video())).unwrap();
+    let typed = format!("{MOVIE}\n");
+    succeeded(install.at_a_terminal(&["clean-source", MOVIE], &typed));
+    fs::write(install.disk(&video()), b"the videO").unwrap();
+
+    let output = install.run(&["verify", MOVIE]);
+    let report = String::from_utf8_lossy(&output.stdout).into_owned();
+    failed(output);
+    assert!(report.contains("film.mkv: has another content"), "{report}");
+    let said = failed(install.run(&["restore", MOVIE]));
+    assert!(said.contains("hash_mismatch"), "{said}");
+    assert!(!install.library(&video()).exists());
+}
+
+#[test]
 fn no_command_touches_a_disk_without_its_mark() {
     let mut install = with_movie();
     install.ok(&["archive", MOVIE]);
@@ -130,12 +180,14 @@ fn no_command_touches_a_disk_without_its_mark() {
         }
         let before = (files(&install.library("")), files(&install.disk("")));
         let typed = format!("{MOVIE}\n");
-        for command in [["archive", MOVIE], ["verify", MOVIE]] {
-            let said = failed(install.run(&command));
-            assert!(said.contains("disk_missing"), "{command:?}: {said}");
+        for command in ["archive", "verify", "restore"] {
+            let said = failed(install.run(&[command, MOVIE]));
+            assert!(said.contains("disk_missing"), "{command}: {said}");
         }
-        let said = failed(install.at_a_terminal(&["clean-source", MOVIE], &typed));
-        assert!(said.contains("disk_missing"), "clean-source: {said}");
+        for command in ["clean-source", "delete-archive"] {
+            let said = failed(install.at_a_terminal(&[command, MOVIE], &typed));
+            assert!(said.contains("disk_missing"), "{command}: {said}");
+        }
         assert!(failed(install.run(&["list"])).contains("disk_missing"));
         failed(install.run(&["check"]));
         assert_eq!(
