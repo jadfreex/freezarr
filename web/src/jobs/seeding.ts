@@ -32,7 +32,7 @@ export interface Looked {
   unit: string;
   /** What `inspect` returned. */
   files: FileInfo[];
-  /** The imports of the history of the app. */
+  /** The imports of the history of the app, for the movie or the season. */
   imports: Import[];
 }
 
@@ -54,19 +54,25 @@ export async function checkSeeding(
     const known = latest.get(each.path);
     if (known === undefined || each.at >= known.at) latest.set(each.path, each);
   }
-  const wanted: { file: string; bytes: number; hash: string }[] = [];
+  const torrentsOf = ({ downloadId }: Import): string[] =>
+    downloadId === null ? [] : [downloadId.toLowerCase()];
+  const all = [...latest.values()].flatMap(torrentsOf);
+  const wanted: { file: string; bytes: number; hashes: string[] }[] = [];
   for (const { path, size } of linked) {
     const file = `${unit}/${path}`;
-    const hash = latest.get(`${prefix}/${file}`)?.downloadId;
-    if (hash === undefined || hash === null) {
+    const own = latest.get(`${prefix}/${file}`);
+    // A path that no import names, as of a subtitle or of a renamed video, may be of any torrent
+    // of the movie or the season. One whose last import had no download was imported by hand.
+    const hashes = own === undefined ? all : torrentsOf(own);
+    if (hashes.length === 0) {
       return { wait: coded("links_without_download", { file }) };
     }
-    wanted.push({ file, bytes: size, hash: hash.toLowerCase() });
+    wanted.push({ file, bytes: size, hashes });
   }
 
   let states: Map<string, string>;
   try {
-    states = await qbittorrent.states(wanted.map(({ hash }) => hash));
+    states = await qbittorrent.states(wanted.flatMap(({ hashes }) => hashes));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
     return { wait: error.problem };
@@ -74,11 +80,14 @@ export async function checkSeeding(
 
   let kept = 0;
   let gone = 0;
-  for (const { file, bytes, hash } of wanted) {
-    const state = states.get(hash);
-    if (state === undefined) gone += bytes;
-    else if (state === STOPPED) kept += bytes;
-    else return { wait: coded("torrent_active", { file, state }) };
+  for (const { file, bytes, hashes } of wanted) {
+    const here = hashes.flatMap((hash) => states.get(hash) ?? []);
+    const state = here.find((each) => each !== STOPPED);
+    if (state !== undefined) {
+      return { wait: coded("torrent_active", { file, state }) };
+    }
+    if (here.length > 0) kept += bytes;
+    else gone += bytes;
   }
   const warnings: Coded[] = [];
   if (kept > 0) warnings.push(coded("torrent_in_client", { bytes: kept }));
