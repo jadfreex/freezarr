@@ -11,7 +11,10 @@ import { confirmationOf } from "./confirmation";
 let home: House;
 afterEach(() => home.stop());
 
+const MOVIE = "movies/Invented Movie (2003)";
 const SEASON = "tv/Example Show (2001)/Season 01";
+
+type Media = "movie" | "series";
 
 interface Cut {
   /** The call of the jobs at which the web dies, from 1. */
@@ -47,26 +50,44 @@ function cutting({ at, after }: Cut, count: { calls: number }) {
     ) as unknown as Apps;
 }
 
-/**
- * Archives season 1 and brings it back, with a torrent that holds one of its files stopped, so
- * that every step asks everything it can. Returns what is left and the calls that were made.
- */
-async function roundTrip(cut: Cut, every: () => void = () => {}) {
-  const count = { calls: 0 };
-  home = await house({ wrap: cutting(cut, count) });
+/** The title of a round trip, with a torrent, stopped, that holds one of its videos. */
+function title(media: Media) {
   const { world } = home;
-  const series = world.addSeries();
-  const video = `${SEASON}/S01E01.mkv`;
+  const movie = media === "movie" ? world.addMovie() : null;
+  const series = media === "series" ? world.addSeries() : null;
+  const unit = movie ? MOVIE : SEASON;
+  const video = movie
+    ? `${MOVIE}/Invented Movie (2003).mkv`
+    : `${SEASON}/S01E01.mkv`;
+  const id = (movie ?? series)!.id;
   world.library.get(video)!.nlink = 2;
   world.history.push({
-    app: "sonarr",
-    id: series.id,
-    season: 1,
+    app: movie ? "radarr" : "sonarr",
+    id,
+    season: movie ? null : 1,
     path: video,
     downloadId: HASH,
     at: 1,
   });
   world.torrents.set(HASH.toLowerCase(), "stoppedUP");
+  const monitored = () =>
+    movie
+      ? [movie.monitored]
+      : [
+          ...series!.seasons.map((s) => s.monitored),
+          ...series!.episodes.map((e) => e.monitored),
+        ];
+  const archive = () =>
+    movie ? home.archiveMovie(id) : home.archiveSeasons(id, 1);
+  return { unit, monitored, archive };
+}
+
+/** Archives and brings back. Returns what is left and the calls that were made. */
+async function roundTrip(media: Media, cut: Cut, every: () => void = () => {}) {
+  const count = { calls: 0 };
+  home = await house({ wrap: cutting(cut, count) });
+  const { world } = home;
+  const { unit, monitored, archive } = title(media);
 
   const end = async (id: number) => {
     for (let ticks = 0; home.job(id).state !== "done"; ticks++) {
@@ -84,20 +105,16 @@ async function roundTrip(cut: Cut, every: () => void = () => {}) {
       await home.tick();
     }
   };
-  const archive = await home.archiveSeasons(series.id, 1);
-  await end(archive);
-  const restore = await home.ofUnits("restore", SEASON);
-  await end(restore);
+  await end(await archive());
+  await end(await home.ofUnits("restore", unit));
   // The last notice goes out with the cycle after the end.
   await home.tick();
 
   const left = {
-    library: [...world.library]
-      .map(([path, f]) => [path, f.content, f.mtime_ns])
-      .sort(),
+    // The same every time, but for its dates and ids.
+    library: [...world.library].map(([path, f]) => [path, f.content]).sort(),
     disk: [...world.disk.keys()],
-    seasons: series.seasons.map((s) => s.monitored),
-    episodes: series.episodes.map((e) => e.monitored),
+    monitored: monitored(),
     archives: home.db.query("SELECT unit FROM archives").all(),
     jobs: home.db.query("SELECT kind, state, attempt FROM jobs").all(),
     told: home.db
@@ -109,41 +126,39 @@ async function roundTrip(cut: Cut, every: () => void = () => {}) {
   return { left, calls: count.calls };
 }
 
-/** The library is made the same every time, but for its dates and ids. */
-const comparable = ({
-  library,
-  ...rest
-}: Awaited<ReturnType<typeof roundTrip>>["left"]) => ({
-  ...rest,
-  library: library.map(([path, content]) => [path, content]),
-});
-
 const NEVER = { at: 0, after: false };
 
-test("cut at any call to an app, the jobs end the same", async () => {
-  const whole = await roundTrip(NEVER);
-  expect(whole.calls).toBeGreaterThan(25);
-  const expected = comparable(whole.left);
-  expect(expected.disk).toEqual([]);
-  expect(expected.seasons).toEqual([true, true]);
-  expect(expected.episodes).toEqual([true, false, true, false]);
-  for (let at = 1; at <= whole.calls; at++) {
-    for (const after of [false, true]) {
-      home.stop();
-      const { left } = await roundTrip({ at, after });
-      expect([at, after, comparable(left)]).toEqual([at, after, expected]);
+const WATCHED = {
+  movie: [true],
+  series: [true, true, true, false, true, false],
+};
+
+test.each(["movie", "series"] as const)(
+  "cut at any call to an app, the jobs of a %s end the same",
+  async (media) => {
+    const whole = await roundTrip(media, NEVER);
+    expect(whole.calls).toBeGreaterThan(20);
+    expect(whole.left.disk).toEqual([]);
+    expect(whole.left.monitored).toEqual(WATCHED[media]);
+    for (let at = 1; at <= whole.calls; at++) {
+      for (const after of [false, true]) {
+        home.stop();
+        const { left } = await roundTrip(media, { at, after });
+        expect([at, after, left]).toEqual([at, after, whole.left]);
+      }
     }
-  }
-}, 300_000);
+  },
+  300_000,
+);
 
 test("started again before every cycle, the jobs end the same", async () => {
-  const whole = await roundTrip(NEVER);
+  const whole = await roundTrip("series", NEVER);
   home.stop();
   let restarts = 0;
-  const { left } = await roundTrip(NEVER, () => {
+  const { left } = await roundTrip("series", NEVER, () => {
     home.restart();
     restarts++;
   });
   expect(restarts).toBeGreaterThan(15);
-  expect(comparable(left)).toEqual(comparable(whole.left));
+  expect(left).toEqual(whole.left);
 }, 60_000);

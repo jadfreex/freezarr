@@ -621,6 +621,71 @@ describe("discarding", () => {
   });
 });
 
+test("a task that goes on keeps its worker taken for on", async () => {
+  const movie = home.world.addMovie();
+  const id = await home.archiveMovie(movie.id);
+  await home.until(id, "copying");
+  await home.runner.cycle();
+  const task = (await home.worker.poll())!;
+  for (let i = 0; i < 4; i++) {
+    home.world.now += 50_000;
+    const progress = await fetch(
+      `http://127.0.0.1:${home.port}/api/worker/tasks/${task.id}/progress`,
+      {
+        method: "POST",
+        headers: { authorization: home.bearer },
+        body: JSON.stringify({
+          phase: "copying",
+          bytes_done: i,
+          bytes_total: 4,
+          file: null,
+        }),
+      },
+    );
+    expect(await progress.json()).toEqual({ cancel: false });
+    await home.runner.cycle();
+    expect(home.job(id).waitReason).toBeNull();
+  }
+});
+
+test("what arrives after the recheck is left, and said", async () => {
+  const movie = home.world.addMovie();
+  const id = await home.archiveMovie(movie.id);
+  await home.confirm(id);
+  await home.until(id, "cleaning");
+  home.world.write(`${MOVIE}/late.srt`, "late words");
+  await home.until(id, "done");
+  expect(home.world.under(MOVIE).map(([path]) => path)).toEqual([
+    `${MOVIE}/late.srt`,
+  ]);
+  expect(home.codes(id)).toContain("leftover");
+});
+
+test("a missing subtitle of a copy whose deletion started is brought back first", async () => {
+  const movie = home.world.addMovie();
+  await givenUp(movie.id);
+  home.world.disk.get(MOVIE)!.manifest.release_started = true;
+  home.world.library.delete(WORDS);
+  await readDisk();
+  const discard = await home.ofUnits("discard", MOVIE);
+  await home.until(discard, "awaiting_confirmation");
+  expect(confirmation(discard).missing).toEqual([WORDS]);
+  await home.ask(`/jobs/${discard}/confirm`, [
+    ["selection_hash", confirmation(discard).selectionHash],
+  ]);
+  // The worker refuses: the disk may hold the only one.
+  await home.until(discard, "failed");
+  expect(home.job(discard).error).toMatchObject({
+    code: "worker_failed",
+    data: { error: "changed" },
+  });
+  expect(home.world.disk.has(MOVIE)).toBe(true);
+
+  await home.finish(await home.ask(`/jobs/${discard}/bring-back`));
+  expect(home.world.under(MOVIE)).toHaveLength(2);
+  expect(home.world.disk.size).toBe(0);
+});
+
 test("a task answered twice does nothing the second time", async () => {
   const movie = home.world.addMovie();
   const id = await home.archiveMovie(movie.id);
