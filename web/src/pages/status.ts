@@ -6,9 +6,10 @@ import type { Database } from "bun:sqlite";
 import { type Html, html } from "../html";
 import { type KeptProgress, progressOf } from "../jobs/progress";
 import type { Job } from "../jobs/store";
+
 import { phrase } from "../texts";
 import { outdated } from "./header";
-import type { View } from "./layout";
+import { detailUnder, type View } from "./layout";
 
 /** A report older than this says nothing of the speed there is now. */
 const FRESH_MS = 30_000;
@@ -26,13 +27,16 @@ function waiting(view: View, job: Job): Html | false {
     behind !== null
       ? texts.header.outdated[behind]
       : texts.waits[job.waitReason];
-  const detail =
-    behind === null && job.waitData !== null
-      ? phrase(language, format, job.waitData)
+  const data = behind === null ? job.waitData : null;
+  // A failure of the worker is what is being waited for: its sentence is said already.
+  const more =
+    data !== null && data.code !== "worker_failed"
+      ? phrase(language, format, data)
       : null;
   return html`<p class="wait">
-    <strong>${texts.waiting}</strong> ${why}. ${detail !== null && detail}
-  </p>`;
+      <strong>${texts.waiting}</strong> ${why}. ${more}
+    </p>
+    ${data !== null && detailUnder(data)}`;
 }
 
 function paused(view: View, why: string): Html {
@@ -42,16 +46,25 @@ function paused(view: View, why: string): Html {
   </p>`;
 }
 
-function moving(view: View, progress: KeptProgress, now: number): Html {
+function moving(
+  view: View,
+  job: Job,
+  progress: KeptProgress,
+  now: number,
+): Html {
   const { texts, format } = view;
   const { phase, bytes_done: done, bytes_total: total, file } = progress;
+  // "Copying" is the state too, and once is enough.
+  const what =
+    texts.phases[phase] === texts.states[job.state]
+      ? null
+      : texts.phases[phase];
   const speed =
     progress.busy === null && now - progress.at <= FRESH_MS
       ? progress.rate
       : null;
   return html`<p>
-      ${texts.phases[phase]}
-      ${file !== null && html`<span class="path">${file}</span>`}
+      ${what} ${file !== null && html`<span class="path">${file}</span>`}
     </p>
     ${progress.busy !== null && paused(view, progress.busy)}
     ${
@@ -82,10 +95,6 @@ export function statusBlock(
 ): Html {
   const { texts, language, format } = view;
   const progress = isActive(job) ? progressOf(db, job.id) : null;
-  const detail =
-    job.error !== null && "detail" in job.error.data
-      ? job.error.data.detail
-      : null;
   return html`<div
     class="job-status"
     data-fragment="/jobs/${job.id}/fragment"
@@ -97,8 +106,8 @@ export function statusBlock(
     ${
       job.error !== null &&
       html`<p class="error">${phrase(language, format, job.error)}</p>
-        ${detail !== null && html`<p class="detail" lang="en">${detail}</p>`}`
+        ${detailUnder(job.error)}`
     }
-    ${progress !== null && job.waitReason !== "worker_offline" && moving(view, progress, now)}
+    ${progress !== null && job.waitReason !== "worker_offline" && moving(view, job, progress, now)}
   </div>`;
 }

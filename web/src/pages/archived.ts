@@ -11,7 +11,7 @@ import type { Context } from "../jobs/context";
 import { libraryPath } from "../jobs/units";
 import { listingOf, openTasks } from "../jobs/store";
 import { phrase } from "../texts";
-import { csrfInput, layout, type View } from "./layout";
+import { csrfInput, detailUnder, layout, type View } from "./layout";
 
 /** How the last reading that the web asked for, of no job, is going. */
 export interface Reading {
@@ -210,7 +210,10 @@ export function archivedPage(
         </p>`
       }
       ${monitored.failed.map(
-        (why) => html`<p class="error">${phrase(language, format, why)}</p>`,
+        (why) =>
+          html`<p class="error">
+            ${phrase(language, format, why)} ${detailUnder(why)}
+          </p>`,
       )}
       ${
         released.length === 0

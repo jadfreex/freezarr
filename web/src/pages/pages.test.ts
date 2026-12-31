@@ -5,7 +5,7 @@ import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { type House, house } from "../../test/house";
-import { coded, type JobKind, type WaitReason } from "../codes";
+import { type Coded, coded, type JobKind, type WaitReason } from "../codes";
 import { type JobState, openDatabase } from "../db";
 import { addEvent } from "../events";
 import type { Language } from "../language";
@@ -128,6 +128,8 @@ describe("every state, wait and kind of job", () => {
           expect(page.includes(`/jobs/${id}/cancel`)).toBe(!!expected.cancel);
           expect(page.includes(`/jobs/${id}/retry`)).toBe(!!expected.retry);
           expect(page).toContain("Invented &lt;b&gt;");
+          // Without events there is no title over nothing.
+          expect(page).not.toMatch(/<h2>(History|Historial)<\/h2>/);
           const list = jobsPage(view(language), db, NOW).value;
           expect(list).toContain(`href="/jobs/${id}"`);
           expect(paragraph(list, expected[language])).toBe(true);
@@ -431,6 +433,8 @@ describe("the pages of a house", () => {
           expect(page).toContain(side);
           expect(page).not.toContain("The worker is off");
           expect(page).not.toContain("El ejecutor está apagado");
+          expect(page).not.toMatch(/Worker seen|Ejecutor visto/);
+          expect(page).not.toMatch(/free on the disk|libres en el disco/);
         }
         expect(await text("/archived")).toContain(side);
       }
@@ -472,6 +476,8 @@ describe("the pages of a house", () => {
       expect(page).toContain('value="2000000000"');
       expect(page).toContain("200 MB/s");
       expect(page).toContain("about 30 sec left");
+      // The state says it, and once is enough.
+      expect(page).not.toMatch(/<p>\s*Copying\s/);
     }
     await report(2_000_000_000, "backup.service is activating");
     for (const path of [`/jobs/${id}`, "/jobs"]) {
@@ -556,6 +562,177 @@ describe("the pages of a house", () => {
     );
   });
 
+  /** What the paragraph of the wait says, without its markup. */
+  const waitOf = (page: string) =>
+    /<p class="wait">([\s\S]*?)<\/p>/
+      .exec(page)![1]!
+      .replace(/<[^>]*>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  const under = (detail: string) =>
+    new RegExp(`<span class="detail" lang="en">${detail}</span>`);
+
+  for (const code of [
+    "disk_missing",
+    "library_unreachable",
+    "no_space",
+    "busy",
+  ] as const) {
+    test(`technical detail: a wait for ${code} says it once`, async () => {
+      home.worker.fails.set("archive_copy", { code, retryable: true });
+      const movie = home.world.addMovie();
+      const id = await home.archiveMovie(movie.id);
+      await home.until(id, (job) => job.waitReason === code);
+      for (const [language, waiting] of [
+        ["en", "Waiting:"],
+        ["es", "Esperando:"],
+      ] as const) {
+        await speak(language);
+        for (const path of [`/jobs/${id}`, `/jobs/${id}/fragment`, "/jobs"]) {
+          const page = await text(path);
+          expect(waitOf(page)).toBe(`${waiting} ${WAITS[code][language]}.`);
+          expect(page).toMatch(under("made up"));
+        }
+      }
+    });
+  }
+
+  test("technical detail: a wait for an app says both sentences", () => {
+    const db = openDatabase(":memory:");
+    const id = written(db, "archive", "queued", { wait: "app_unreachable" });
+    db.query("UPDATE jobs SET wait_data = ? WHERE id = ?").run(
+      JSON.stringify(coded("app_unreachable", { app: "radarr" })),
+      id,
+    );
+    for (const [language, said] of [
+      ["en", "Waiting: An app is not answering. Radarr cannot be reached."],
+      ["es", "Esperando: Una app no responde. No se llega a Radarr."],
+    ] as const) {
+      expect(waitOf(jobPage(view(language), db, id, NOW)!.value)).toBe(said);
+    }
+    db.close();
+  });
+
+  test("technical detail: of a warning of the confirmation", () => {
+    const db = openDatabase(":memory:");
+    const id = written(db, "archive", "awaiting_confirmation");
+    addEvent(db, id, NOW, coded("asked", {}));
+    addEvent(db, id, NOW, coded("jellyfin_not_updated", { detail: "made up" }));
+    for (const language of LANGUAGES) {
+      expect(confirmationPage(view(language), db, id)!.value).toMatch(
+        under("made up"),
+      );
+    }
+    db.close();
+  });
+
+  test("technical detail: of an app, in the pages and a refused form", async () => {
+    const movie = home.world.addMovie();
+    await home.finish(await home.archiveMovie(movie.id));
+    await home.post("/archived/read");
+    await home.tick();
+    const other = home.world.addMovie("Other (2004)", 3);
+    home.world.fault = (app) => (app === "radarr" ? 500 : undefined);
+    for (const language of LANGUAGES) {
+      await speak(language);
+      for (const path of ["/?sort=name", "/archived"]) {
+        expect(await text(path)).toMatch(under("made up"));
+      }
+      const refused = await home.post("/jobs", [
+        ["kind", "archive"],
+        ["media", "movie"],
+        ["app_id", String(other.id)],
+      ]);
+      expect(refused.status).toBe(502);
+      expect(refused.text).toMatch(under("made up"));
+    }
+  });
+
+  /** A series whose first season is a file with two episodes and one with another. */
+  function doubleEpisode() {
+    const series = home.world.addSeries();
+    const unit = `${series.folder}/Season 01`;
+    for (const file of series.files.filter((f) => f.season === 1)) {
+      home.world.library.delete(file.path);
+    }
+    series.files = series.files.filter((f) => f.season !== 1);
+    series.episodes.push({ id: 900, season: 1, episode: 3, monitored: true });
+    for (const [i, name] of ["S01E01E02.mkv", "S01E03.m2ts"].entries()) {
+      const path = `${unit}/${name}`;
+      home.world.write(path, name, 1000 + i);
+      series.files.push({ id: 901 + i, path, season: 1 });
+    }
+    return { series, unit };
+  }
+
+  const THREE = /<dt>Episodes<\/dt>\s*<dd>3<\/dd>/;
+
+  test("confirmation: the episodes of an archive and of a restore", async () => {
+    const { series, unit } = doubleEpisode();
+    const id = await home.archiveSeasons(series.id, 1);
+    await home.until(id, "awaiting_confirmation");
+    expect(await text(`/jobs/${id}/confirm`)).toMatch(THREE);
+    await home.finish(id);
+    await home.post("/archived/read");
+    await home.tick();
+    const restore = await home.ofUnits("restore", unit);
+    await home.until(restore, "awaiting_confirmation");
+    expect(await text(`/jobs/${restore}/confirm`)).toMatch(THREE);
+    await speak("es");
+    expect(await text(`/jobs/${restore}/confirm`)).toMatch(
+      /<dt>Episodios<\/dt>\s*<dd>3<\/dd>/,
+    );
+  });
+
+  /** An archive of that season, given up with the copy made. */
+  async function givenUp(seriesId: number) {
+    const id = await home.archiveSeasons(seriesId, 1);
+    await home.until(id, "awaiting_confirmation");
+    await home.ask(`/jobs/${id}/cancel`);
+    await home.tick();
+  }
+
+  test("confirmation: the episodes of a discard", async () => {
+    const { series, unit } = doubleEpisode();
+    await givenUp(series.id);
+    const discard = await home.ofUnits("discard", unit);
+    await home.until(discard, "awaiting_confirmation");
+    expect(await text(`/jobs/${discard}/confirm`)).toMatch(THREE);
+  });
+
+  test("confirmation: a replaced video is listed, and no episodes", async () => {
+    const { series, unit } = doubleEpisode();
+    await givenUp(series.id);
+    const gone = `${unit}/S01E03.m2ts`;
+    const instead = `${unit}/S01E03 proper.mkv`;
+    home.world.library.delete(gone);
+    series.files = series.files.filter((f) => f.path !== gone);
+    home.world.write(instead, "another version", 2000);
+    series.files.push({ id: 950, path: instead, season: 1 });
+    const discard = await home.ofUnits("discard", unit);
+    await home.until(discard, "awaiting_confirmation");
+    for (const [language, only, has] of [
+      [
+        "en",
+        "Videos of the copy that only the disk has",
+        "What the library has instead",
+      ],
+      [
+        "es",
+        "Videos de la copia que solo tiene el disco",
+        "Lo que la biblioteca tiene en su lugar",
+      ],
+    ] as const) {
+      await speak(language);
+      const page = await text(`/jobs/${discard}/confirm`);
+      const section = (title: string) =>
+        new RegExp(`<h2>${title}</h2>[\\s\\S]*?</section>`).exec(page)![0];
+      expect(section(only)).toContain(gone);
+      expect(section(has)).toContain(instead);
+      expect(page).not.toMatch(/<dt>(Episodes|Episodios)<\/dt>/);
+    }
+  });
+
   test("a failed job says why, and offers to bring back what is missing", async () => {
     const movie = home.world.addMovie();
     const id = await home.archiveMovie(movie.id);
@@ -574,4 +751,66 @@ describe("the pages of a house", () => {
     expect(page).toContain(`/jobs/${discard}/bring-back`);
     expect(page).toContain(`/jobs/${discard}/retry`);
   });
+
+  const changed = coded("worker_failed", {
+    error: "changed",
+    detail: "made up",
+  });
+
+  /** A discard or a restore of a movie, left failed like that. */
+  async function failed(
+    kind: "discard" | "restore",
+    copy: "verified" | "released",
+    why: Coded,
+  ) {
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    if (copy === "released") {
+      await home.finish(id);
+    } else {
+      await home.until(id, "awaiting_confirmation");
+      await home.ask(`/jobs/${id}/cancel`);
+      await home.tick();
+      home.world.disk.get(movie.folder)!.manifest.release_started = true;
+      await home.post("/archived/read");
+      await home.tick();
+    }
+    const job = await home.ofUnits(kind, movie.folder);
+    home.db
+      .query(
+        "UPDATE jobs SET state = 'failed', error_code = ?, error_data = ? WHERE id = ?",
+      )
+      .run(why.code, JSON.stringify(why.data), job);
+    return job;
+  }
+
+  for (const [name, kind, why] of [
+    ["only_copy", "discard", coded("only_copy", { files: ["a.srt"] })],
+    ["changed, to discard", "discard", changed],
+    ["changed, to restore", "restore", changed],
+  ] as const) {
+    test(`bring back is offered and accepted: ${name}`, async () => {
+      const id = await failed(kind, "verified", why);
+      expect(await text(`/jobs/${id}`)).toContain(`/jobs/${id}/bring-back`);
+      const restore = await home.ask(`/jobs/${id}/bring-back`);
+      expect(home.job(restore).kind).toBe("restore");
+      expect(home.job(id).state).toBe("cancelled");
+    });
+  }
+
+  for (const [name, copy, why] of [
+    [
+      "another error of the worker",
+      "verified",
+      coded("worker_failed", { error: "io", detail: "made up" }),
+    ],
+    ["changed, of a released copy only", "released", changed],
+  ] as const) {
+    test(`bring back is neither offered nor accepted: ${name}`, async () => {
+      const id = await failed("restore", copy, why);
+      expect(await text(`/jobs/${id}`)).not.toContain("/bring-back");
+      expect((await home.post(`/jobs/${id}/bring-back`)).status).toBe(409);
+      expect(home.job(id).state).toBe("failed");
+    });
+  }
 });

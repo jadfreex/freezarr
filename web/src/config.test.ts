@@ -5,8 +5,11 @@ import { join } from "node:path";
 
 import { ConfigError, type Env, loadConfig } from "./config";
 
-const dir = mkdtempSync(join(tmpdir(), "freezarr-config."));
-afterAll(() => rmSync(dir, { recursive: true }));
+// Made by the first test that needs it: with `-t`, Bun does not reach `afterAll` if it runs none.
+let dir = "";
+afterAll(() => {
+  if (dir !== "") rmSync(dir, { recursive: true });
+});
 
 const hash = await Bun.password.hash("a password", {
   algorithm: "argon2id",
@@ -26,6 +29,7 @@ const base: Env = {
 
 /** A file with `content`, for a `_FILE` variable. */
 function file(name: string, content: string): string {
+  dir ||= mkdtempSync(join(tmpdir(), "freezarr-config."));
   const path = join(dir, name);
   writeFileSync(path, content);
   return path;

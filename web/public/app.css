@@ -96,6 +96,12 @@ main form {
   max-width: 20rem;
 }
 
+.buttons {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
 /* The language in use, told apart by more than its colour. */
 button[aria-pressed="true"] {
   border: 2px solid var(--accent);

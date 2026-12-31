@@ -1,6 +1,7 @@
 // The frame of every page.
 
 import { CSRF_FIELD } from "../auth";
+import { type Coded, detailOf } from "../codes";
 import { type Format, formatter } from "../format";
 import { type Html, html } from "../html";
 import { type Language, LANGUAGES } from "../language";
@@ -144,7 +145,19 @@ export function layout(
 }
 
 /** A page that only says what went wrong, with the way back. */
-export const problemPage = (view: View, title: string, why?: string): Html =>
+/** The technical words of a code, in their own language, under the translated ones. */
+export function detailUnder(why: Coded): Html | false {
+  const detail = detailOf(why);
+  return (
+    detail !== null && html`<span class="detail" lang="en">${detail}</span>`
+  );
+}
+
+export const problemPage = (
+  view: View,
+  title: string,
+  why?: string | Html,
+): Html =>
   layout(
     view,
     title,

@@ -75,7 +75,14 @@ export interface FakeSeries {
 export const sha = (content: string): string =>
   createHash("sha256").update(content).digest("hex");
 
-const isVideo = (path: string) => path.endsWith(".mkv");
+const isVideo = (path: string) => /\.(mkv|m2ts)$/.test(path);
+
+/** Whether the name of a file says it holds that episode, as `S01E01E02.mkv` holds two. */
+function holds(path: string, season: number, episode: number): boolean {
+  const found = /S(\d+)((?:E\d+)+)[^/]*$/.exec(path);
+  const numbers = found?.[2]?.split("E").slice(1).map(Number) ?? [];
+  return Number(found?.[1]) === season && numbers.includes(episode);
+}
 
 export class World {
   now = 1_000_000_000_000;
@@ -408,6 +415,9 @@ export class World {
           seasonNumber: e.season,
           episodeNumber: e.episode,
           monitored: e.monitored,
+          episodeFileId:
+            series.files.find((f) => holds(f.path, e.season, e.episode))?.id ??
+            0,
         }));
     }
     return 404;

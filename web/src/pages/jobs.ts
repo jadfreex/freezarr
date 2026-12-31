@@ -5,17 +5,11 @@ import type { Database } from "bun:sqlite";
 import { eventsOf } from "../events";
 import { type Html, html } from "../html";
 import { type Confirmation, confirmationOf } from "../jobs/confirmation";
+import { toBringBack } from "../jobs/actions";
 import { next, TransitionError } from "../jobs/machine";
-import {
-  copyOf,
-  filesOf,
-  type Job,
-  jobById,
-  tasksOf,
-  unitsOf,
-} from "../jobs/store";
+import { filesOf, type Job, jobById, tasksOf, unitsOf } from "../jobs/store";
 import { phrase } from "../texts";
-import { csrfInput, layout, type View } from "./layout";
+import { csrfInput, detailUnder, layout, type View } from "./layout";
 import { isActive, statusBlock } from "./status";
 
 /** The seasons of a job, in order; none for a movie. */
@@ -85,26 +79,8 @@ export function buttonsOf(db: Database, job: Job): Buttons {
     confirm: job.state === "awaiting_confirmation",
     cancel,
     retry: job.state === "failed",
-    bringBack: bringsBack(db, job),
+    bringBack: Array.isArray(toBringBack(db, job)),
   };
-}
-
-/**
- * A discard or a restore that found the library without what only the copy may have, and
- * no job of those units has a deletion of the originals to finish first.
- */
-function bringsBack(db: Database, job: Job): boolean {
-  if (job.state !== "failed" || job.error?.code !== "only_copy") return false;
-  return unitsOf(db, job.id).every(({ unit }) => {
-    const pending = db
-      .query(
-        `SELECT 1 FROM jobs j JOIN job_units u ON u.job_id = j.id
-         WHERE u.unit = ? AND j.release_started_at IS NOT NULL
-           AND j.state NOT IN ('done', 'cancelled')`,
-      )
-      .get(unit);
-    return pending === null && copyOf(db, unit)?.release_started === true;
-  });
 }
 
 const action = (view: View, job: Job, path: string, label: string): Html =>
@@ -155,23 +131,21 @@ export function jobPage(
               )}
             </ul>`
       }
-      <h2>${texts.history}</h2>
-      <ol class="history">
-        ${events.map(
-          ({ at, event }) =>
-            html`<li>
-              <time datetime="${new Date(at).toISOString()}"
-                >${format.date(at)}</time
-              >
-              ${phrase(language, format, event)}
-              ${
-                "detail" in event.data &&
-                event.data.detail !== null &&
-                html`<span class="detail" lang="en">${event.data.detail}</span>`
-              }
-            </li>`,
-        )}
-      </ol>`,
+      ${
+        events.length > 0 &&
+        html`<h2>${texts.history}</h2>
+          <ol class="history">
+            ${events.map(
+              ({ at, event }) =>
+                html`<li>
+                  <time datetime="${new Date(at).toISOString()}"
+                    >${format.date(at)}</time
+                  >
+                  ${phrase(language, format, event)} ${detailUnder(event)}
+                </li>`,
+            )}
+          </ol>`
+      }`,
     { live: isActive(job) },
   );
 }
@@ -193,22 +167,20 @@ const section = (title: string, body: Html): Html =>
     ${body}
   </section>`;
 
-/** How many episodes are in what is asked; `null` for a movie. */
+/**
+ * How many episodes are in what is asked, as Sonarr counted them; `null` if it cannot be said: of
+ * a video that was replaced Sonarr no longer knows what it had.
+ */
 function episodesOf(
   db: Database,
   job: Job,
   confirmation: Confirmation,
 ): number | null {
-  if (job.media !== "series") return null;
+  if (job.media !== "series" || confirmation.replaced.length > 0) return null;
   const asked = eventsOf(db, job.id)
     .map(({ event }) => event)
     .findLast((event) => event.code === "asked");
-  if (asked?.code === "asked" && asked.data.episodes !== undefined) {
-    return asked.data.episodes;
-  }
-  return confirmation.files.filter(({ path }) =>
-    /\.(mkv|mp4|avi|m4v|ts)$/i.test(path),
-  ).length;
+  return asked?.code === "asked" ? (asked.data.episodes ?? null) : null;
 }
 
 /** What is deleted, from where, what stays and what to be warned of. */
@@ -253,7 +225,10 @@ export function confirmationPage(
         (warnings.length > 0 || others > 0) &&
         html`<ul class="warnings">
           ${warnings.map(
-            (warning) => html`<li>${phrase(language, format, warning)}</li>`,
+            (warning) =>
+              html`<li>
+                ${phrase(language, format, warning)} ${detailUnder(warning)}
+              </li>`,
           )}
           ${others > 0 && html`<li>${texts.otherFiles(others, format)}</li>`}
         </ul>`

@@ -190,6 +190,30 @@ test("a job cannot be cancelled once it deletes", async () => {
   expect(home.job(id).state).toBe("cleaning");
 });
 
+test("a button pressed twice does it once and shows the job", async () => {
+  const movie = home.world.addMovie();
+  const id = await home.archiveMovie(movie.id);
+  await home.until(id, "awaiting_confirmation");
+  const { selectionHash } = confirmationOf(home.db, id)!;
+  const confirm: [string, string][] = [["selection_hash", selectionHash]];
+  expect(await home.ask(`/jobs/${id}/confirm`, confirm)).toBe(id);
+  expect(await home.ask(`/jobs/${id}/confirm`, confirm)).toBe(id);
+  expect(home.codes(id).filter((code) => code === "confirmed")).toHaveLength(1);
+  // Another list was never confirmed.
+  const stale = await home.post(`/jobs/${id}/confirm`, [
+    ["selection_hash", "0".repeat(64)],
+  ]);
+  expect(stale.status).toBe(409);
+
+  const other = home.world.addMovie("Other (2004)", 3);
+  const second = await home.archiveMovie(other.id);
+  expect(await home.ask(`/jobs/${second}/cancel`)).toBe(second);
+  expect(await home.ask(`/jobs/${second}/cancel`)).toBe(second);
+  expect(
+    home.codes(second).filter((code) => code === "cancelled"),
+  ).toHaveLength(1);
+});
+
 test("the worker gets one job at a time, in the order they were asked", async () => {
   const first = home.world.addMovie();
   const second = home.world.addMovie("Other Movie (2004)", 3333);

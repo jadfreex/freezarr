@@ -10,7 +10,7 @@ import type { Context } from "../jobs/context";
 import type { Media } from "../jobs/store";
 import { movieUnit, seasonUnit } from "../jobs/units";
 import { phrase } from "../texts";
-import { csrfInput, layout, type View } from "./layout";
+import { csrfInput, detailUnder, layout, type View } from "./layout";
 
 export interface SeasonEntry {
   number: number;
@@ -166,7 +166,8 @@ function reason(
 ): Html | null {
   const { language, format, texts } = view;
   const said = (why: Coded) =>
-    html`<span class="why">${phrase(language, format, why)}</span>`;
+    html`<span class="why">${phrase(language, format, why)}</span>
+      ${detailUnder(why)}`;
   if (refused !== null) return said(refused);
   if (unit === null) return null;
   const { job, archived } = standing(db, unit);
@@ -232,6 +233,7 @@ function seriesItem(view: View, db: Database, entry: Entry): Html {
     return html`<li>
       <h3>${name(entry)}</h3>
       <span class="why">${phrase(language, format, entry.refused)}</span>
+      ${detailUnder(entry.refused)}
     </li>`;
   }
   const open = entry.seasons.some(
@@ -297,7 +299,7 @@ export function libraryPage(
       ${library.failed.map(
         (why) =>
           html`<p class="error" role="alert">
-            ${texts.appDown(phrase(language, format, why))}
+            ${texts.appDown(phrase(language, format, why))} ${detailUnder(why)}
           </p>`,
       )}
       ${

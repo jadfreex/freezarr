@@ -19,7 +19,7 @@ import {
 import { realClock } from "./clock";
 import { type Config, ConfigError, loadConfig } from "./config";
 import { backup, openDatabase } from "./db";
-import type { Html } from "./html";
+import { type Html, html } from "./html";
 import {
   bringBack,
   cancelJob,
@@ -46,7 +46,7 @@ import {
 import { archivedPage, monitoredAgain } from "./pages/archived";
 import { headerOf } from "./pages/header";
 import { confirmationPage, jobPage, jobsPage } from "./pages/jobs";
-import { problemPage, type View, viewIn } from "./pages/layout";
+import { detailUnder, problemPage, type View, viewIn } from "./pages/layout";
 import { libraryCache, libraryPage } from "./pages/library";
 import { loginPage } from "./pages/login";
 import { statusBlock } from "./pages/status";
@@ -170,7 +170,8 @@ const notFound = (view: View) =>
 function outcomePage(view: View, outcome: Outcome): Response {
   if ("job" in outcome) return redirect(`/jobs/${outcome.job}`);
   if ("unknown" in outcome) return notFound(view);
-  const why = phrase(view.language, view.format, outcome.refused);
+  const why = html`${phrase(view.language, view.format, outcome.refused)}
+  ${detailUnder(outcome.refused)}`;
   return page(problemPage(view, view.texts.refused, why), outcome.status);
 }
 
