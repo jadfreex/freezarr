@@ -237,7 +237,7 @@ export function confirmationPage(
     html`<dl>
         ${
           seasons.length > 0 &&
-          html`<dt>${texts.seasonsLabel}</dt>
+          html`<dt>${texts.seasonsLabel(seasons.length)}</dt>
             <dd>${format.list(seasons.map((n) => format.number(n)))}</dd>`
         }
         ${

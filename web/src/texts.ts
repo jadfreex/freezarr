@@ -61,7 +61,7 @@ export interface Texts {
   files: string;
   noFiles: string;
   history: string;
-  seasonsLabel: string;
+  seasonsLabel(count: number): string;
   episodesLabel: string;
   sizeLabel: string;
   /** What each kind of job deletes and keeps; `button` names the title. */
@@ -223,7 +223,7 @@ const en: Texts = {
   files: "Files",
   noFiles: "No files are listed yet.",
   history: "History",
-  seasonsLabel: "Seasons",
+  seasonsLabel: (count) => (count === 1 ? "Season" : "Seasons"),
   episodesLabel: "Episodes",
   sizeLabel: "Size",
   confirm: {
@@ -519,7 +519,7 @@ const es: Texts = {
   files: "Archivos",
   noFiles: "Todavía no hay archivos en la lista.",
   history: "Historial",
-  seasonsLabel: "Temporadas",
+  seasonsLabel: (count) => (count === 1 ? "Temporada" : "Temporadas"),
   episodesLabel: "Episodios",
   sizeLabel: "Tamaño",
   confirm: {
