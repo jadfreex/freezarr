@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde_json::Value;
@@ -20,7 +20,7 @@ use crate::commands::code_name;
 use crate::config::{self, Config};
 use crate::engine::{self, Engine, Settings, shown};
 use crate::fsroot::Failure;
-use crate::host::{self, Awake};
+use crate::host::{self, Awake, Uptime};
 use crate::library::Library;
 use crate::protocol::web::{
     DiskState, ErrorCode, FileInfo, Output, Phase, PollRequest, PollResponse, Progress,
@@ -61,17 +61,21 @@ pub fn run(path: &Path, recheck_expires_after: Option<u64>) -> anyhow::Result<()
         web.url,
         pace.as_secs()
     );
-    // It can only be shortened: an old check is never let through.
-    let recheck_good_for = recheck_expires_after.map_or(RECHECK_GOOD_FOR, |seconds| {
-        RECHECK_GOOD_FOR.min(Duration::from_secs(seconds))
-    });
     let daemon = Daemon {
         web: client,
         config,
         pace,
-        recheck_good_for,
+        recheck_good_for: good_for(recheck_expires_after),
     };
     daemon.serve()
+}
+
+/// How long an `ok` of a recheck is good. The tests ask for less; nobody gets more, as an old
+/// check is never to be let through.
+fn good_for(asked: Option<u64>) -> Duration {
+    asked.map_or(RECHECK_GOOD_FOR, |seconds| {
+        RECHECK_GOOD_FOR.min(Duration::from_secs(seconds))
+    })
 }
 
 fn read_token(path: &Path) -> anyhow::Result<String> {
@@ -300,14 +304,15 @@ impl Daemon {
     ///
     /// `checked` is when a recheck last looked at the library. Its `ok` is said for a while only,
     /// as the web counts its age from when it gets it.
-    fn deliver(&self, id: u64, mut result: TaskResult, checked: Option<SystemTime>) -> bool {
+    fn deliver(&self, id: u64, mut result: TaskResult, checked: Option<Uptime>) -> bool {
         let path = format!("/api/worker/tasks/{id}/result");
         let mut trouble = Trouble::new();
         let mut replaced = false;
         loop {
             // Looked at before each send: any of them may be the one that arrives.
             let ok = matches!(result, TaskResult::Ok { .. });
-            if ok && checked.is_some_and(|since| expired(since, self.recheck_good_for)) {
+            let age = checked.map(|looked| Uptime::now().since(looked));
+            if ok && age.is_some_and(|age| expired(age, self.recheck_good_for)) {
                 eprintln!("task {id}: {EXPIRED}");
                 result = TaskResult::Failed {
                     code: ErrorCode::Busy,
@@ -373,11 +378,10 @@ fn listed(disk: &Disk, then: impl FnOnce()) -> Result<Output, Failure> {
     })
 }
 
-/// Whether what was seen `since` is too old to be said. By the wall clock, which goes on
-/// while the machine sleeps, as `Instant` does not on Linux. A clock that went back says nothing
-/// of how old it is.
-fn expired(since: SystemTime, good_for: Duration) -> bool {
-    !matches!(SystemTime::now().duration_since(since), Ok(age) if age < good_for)
+/// Whether what was seen that long ago is too old to be said. An age that is not known is
+/// too old.
+fn expired(age: Option<Duration>, good_for: Duration) -> bool {
+    !matches!(age, Some(age) if age < good_for)
 }
 
 /// The web takes nothing that this says: no more tasks are asked for until the service is
@@ -545,7 +549,7 @@ struct Status {
     now: Mutex<Progress>,
     cancel: AtomicBool,
     /// When a recheck that ended well last looked at the library.
-    checked: OnceLock<SystemTime>,
+    checked: OnceLock<Uptime>,
 }
 
 impl Status {
@@ -773,15 +777,22 @@ mod tests {
 
     #[test]
     fn what_a_recheck_found_expires() {
-        let now = SystemTime::now();
-        let ago = |seconds| now - Duration::from_secs(seconds);
-        assert!(!expired(now, RECHECK_GOOD_FOR));
-        assert!(!expired(ago(290), RECHECK_GOOD_FOR));
-        assert!(expired(ago(300), RECHECK_GOOD_FOR));
+        let old = |seconds| expired(Some(Duration::from_secs(seconds)), RECHECK_GOOD_FOR);
+        assert!(!old(0));
+        assert!(!old(290));
+        assert!(old(300));
         // Hours of a web that was down, or of a machine asleep.
-        assert!(expired(ago(3 * 3600), RECHECK_GOOD_FOR));
-        // The clock went back.
-        assert!(expired(now + Duration::from_secs(60), RECHECK_GOOD_FOR));
+        assert!(old(3 * 3600));
+        assert!(expired(None, RECHECK_GOOD_FOR));
+    }
+
+    #[test]
+    fn the_time_a_recheck_is_good_for_can_only_be_shortened() {
+        assert_eq!(good_for(None), RECHECK_GOOD_FOR);
+        assert_eq!(good_for(Some(5)), Duration::from_secs(5));
+        for asked in [300, 301, 3600, u64::MAX] {
+            assert_eq!(good_for(Some(asked)), RECHECK_GOOD_FOR, "{asked}");
+        }
     }
 
     #[test]

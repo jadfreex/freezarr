@@ -2949,6 +2949,27 @@ fn a_video_replaced_while_a_recheck_waits_for_the_next_unit_is_noticed() {
     );
 }
 
+// The last pass has the rules of `release_started` of the first one. Before any deletion, a
+// file that arrived is a change.
+#[test]
+fn an_upgrade_that_arrives_while_a_recheck_reads_the_copy_is_noticed() {
+    let world = World::with_movie();
+    let units = rechecked_units(&world, &[MOVIE]);
+    let video = world.library(VIDEO_FILE);
+    let upgrade = world.library(&format!("{MOVIE}/Film (2001) 2160p.mkv"));
+    let watch = Meddled(|phase, _: &str| {
+        if phase == Phase::Verifying && video.exists() {
+            fs::remove_file(&video).unwrap();
+            fs::write(&upgrade, "a better video").unwrap();
+        }
+    });
+    let message = assert_fails(
+        recheck_watched(&world, &watch, &units, true),
+        ErrorCode::Changed,
+    );
+    assert!(message.contains("2160p"), "{message}");
+}
+
 #[test]
 fn a_copy_that_goes_while_a_recheck_waits_is_noticed() {
     let world = World::with_movie();

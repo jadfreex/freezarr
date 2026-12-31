@@ -17,6 +17,7 @@ use crate::archive::{Disk, FILE_MODE, MANIFEST, utc_now};
 use crate::config::Config;
 use crate::fsroot::{Failure, Renamed, mtime_ns, set_modified, system_time};
 use crate::hash::hex;
+use crate::host::Uptime;
 use crate::library::Library;
 use crate::protocol::agent::{MAX_BODY, is_temp_name};
 use crate::protocol::manifest::{
@@ -624,14 +625,14 @@ impl<'a> Engine<'a> {
         units: &[SourceUnit],
         rehash: bool,
         release_started: bool,
-    ) -> Result<SystemTime, Failure> {
+    ) -> Result<Uptime, Failure> {
         for unit in units {
             let result = self.recheck_unit(unit, rehash, release_started);
             self.blame_disk(result)?;
         }
         // What was checked before a wait is not good after it: a file or the machine may
         // have kept this waiting. All is looked at once more, waiting for nothing.
-        let looked = SystemTime::now();
+        let looked = Uptime::now();
         self.watch.phase(Phase::Listing);
         for unit in units {
             let result = self.compare_source(unit, release_started);
