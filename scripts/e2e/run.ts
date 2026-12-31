@@ -57,6 +57,9 @@ const offered = async (kind: string, unit: string) =>
     const fields = new Map(form.fields);
     return fields.get("kind") === kind && fields.get("unit") === unit;
   });
+/** The files on the disk, but those of `hardlink`, which goes on beside the other cases. */
+const onDisk = () =>
+  world.list(world.disk()).filter((path) => !path.startsWith(`${TEARS_UNIT}/`));
 const sameUnits = (unit: string) =>
   world.list(join(world.media(), unit)).map((p) => `${unit}/${p}`);
 
@@ -152,7 +155,7 @@ const roundtrip: Case = async () => {
       data(world.episode(2, 2))?.PlaybackPositionTicks === half
     );
   });
-  same(world.list(world.disk()), [".freezarr-disk.json"], "files on the disk");
+  same(onDisk(), [".freezarr-disk.json"], "files on the disk");
 };
 
 /** Looked at again every 10 minutes: it is started first and looked at later. */
@@ -349,7 +352,7 @@ const browser: Case = async () => {
     await web.cancel(id);
     // Cancelled in the middle of the copy: its temporaries go, and there is no copy to discard.
     await until("the temporaries to go", async () =>
-      world.list(world.disk()).every((path) => path === ".freezarr-disk.json"),
+      onDisk().every((path) => path === ".freezarr-disk.json"),
     );
   } finally {
     rmSync(extra, { force: true });
