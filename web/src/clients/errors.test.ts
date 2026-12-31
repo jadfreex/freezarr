@@ -4,7 +4,7 @@
 import { afterEach, expect, test } from "bun:test";
 
 import { type Answer, fakeApp } from "../../test/fake-app";
-import { sonarrSeries } from "../../test/recorded";
+import { command, sonarrSeries } from "../../test/recorded";
 import type { AppName, Coded } from "../codes";
 import { AppError, TIMEOUT_MS } from "./http";
 import { jellyfin } from "./jellyfin";
@@ -205,4 +205,39 @@ test("a redirect is not followed: the key would go with it", async () => {
     data: { app: "sonarr", status: 307, detail: null },
   });
   expect(elsewhere.received).toEqual([]);
+});
+
+// The calls that make two requests: the first is answered and the second fails.
+test("401, 404, 500 and timeout, also in the second request of a call", async () => {
+  const series = { "GET /api/v3/series/7": { body: sonarrSeries } };
+  const given = { "POST /api/v3/command": { body: command("queued") } };
+  const twice: [AppName, Record<string, Answer>, Call][] = [
+    [
+      "sonarr",
+      series,
+      (u, t) => sonarr(arr(u), { timeout: t }).monitorSeasons(7, [2], false),
+    ],
+    ["sonarr", given, (u, t) => sonarr(arr(u), { timeout: t }).rescan(7)],
+    ["radarr", given, (u, t) => radarr(arr(u), { timeout: t }).rescan(3)],
+  ];
+  const statuses = [
+    [401, "app_unauthorized"],
+    [404, "app_not_found"],
+    [500, "app_failed"],
+  ] as const;
+  for (const [app, first, call] of twice) {
+    for (const [status, code] of statuses) {
+      const fake = serving({ ...first, "*": { status, body: broken } });
+      expect((await failure(call(fake.url, TIMEOUT_MS))).code).toBe(code);
+      expect(fake.received).toHaveLength(2);
+      fake.stop();
+    }
+    const slow = serving({ ...first, "*": { delay: 500 } });
+    expect(await failure(call(slow.url, 100))).toEqual({
+      code: "app_timeout",
+      data: { app },
+    });
+    expect(slow.received).toHaveLength(2);
+    slow.stop();
+  }
 });
