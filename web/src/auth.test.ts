@@ -39,7 +39,8 @@ test("the cookie is for this origin only, out of reach of scripts, for 30 days",
     "HttpOnly",
     "Max-Age=2592000",
     "Path=/",
-    "SameSite=Strict",
+    // A link from a notice, followed from another site, finds the session.
+    "SameSite=Lax",
     "Secure",
   ]);
   // The database has an HMAC of the identifier, keyed with the hash of the password.

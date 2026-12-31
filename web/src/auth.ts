@@ -29,12 +29,14 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest();
 const keptOf = (id: string, passwordHash: string) =>
   createHmac("sha256", passwordHash).update(id).digest("hex");
 
+// `Lax`, so that a link of a notice opened from another site finds the session. A `GET` from
+// anywhere then carries it: no `GET` may change anything.
 const cookie = (value: string, maxAge: number) =>
   new Bun.Cookie(COOKIE, value, {
     path: "/",
     secure: true,
     httpOnly: true,
-    sameSite: "strict",
+    sameSite: "lax",
     maxAge,
   }).serialize();
 

@@ -186,6 +186,30 @@ test("the right password opens a session and the wrong one does not say why", as
   expect((await send("/", { cookie })).status).toBe(303);
 });
 
+// The cookie is `Lax`: a link on any site opens a page of ours with the session.
+test("no GET changes anything", async () => {
+  const { cookie, csrf } = await signIn();
+  const changes = () =>
+    (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+  const before = changes();
+
+  const paths = Object.entries(routes(deps))
+    .filter(([, methods]) => methods.GET)
+    .map(([path]) => path);
+  expect(paths.length).toBeGreaterThan(0);
+  for (const path of [...paths, "/logout", "/nothing"]) {
+    for (const method of ["GET", "HEAD"]) {
+      await send(path, { method });
+      await send(path, { method, cookie });
+    }
+  }
+  expect(changes()).toBe(before);
+  expect((await send("/", { cookie })).status).toBe(200);
+  // The count does see a write: signing out is one.
+  await send("/logout", { cookie, form: { _csrf: csrf } });
+  expect(changes()).toBeGreaterThan(before);
+});
+
 test("a restart with another password hash ends the sessions", async () => {
   const { cookie } = await signIn();
   const start = async () => (await send("/", { cookie })).status;
