@@ -113,6 +113,29 @@ fn clean_source_is_confirmed_by_typing_the_name_at_a_terminal() {
 }
 
 #[test]
+fn delete_archive_lists_apart_what_only_the_disk_has() {
+    let install = with_movie();
+    let notes = format!("{MOVIE}/notes.nfo");
+    install.put(&notes, b"some notes");
+    install.ok(&["archive", MOVIE]);
+    fs::remove_file(install.library(&subtitle())).unwrap();
+    install.put(&notes, b"other notes, longer");
+
+    let typed = format!("{MOVIE}\n");
+    let screen = succeeded(install.at_a_terminal(&["delete-archive", MOVIE], &typed));
+    let (_, only_disk) = screen
+        .split_once("Only the disk has these files")
+        .expect(&screen);
+    let (only_disk, differ) = only_disk
+        .split_once("not as they were copied")
+        .expect(&screen);
+    assert!(only_disk.contains("film.es.srt"), "{screen}");
+    assert!(!only_disk.contains("notes.nfo"), "{screen}");
+    assert!(differ.contains("notes.nfo"), "{screen}");
+    assert!(!differ.contains("film.es.srt"), "{screen}");
+}
+
+#[test]
 fn the_whole_way_and_back_leaves_the_library_as_it_was() {
     let install = with_movie();
     let original = files(&install.library(""));

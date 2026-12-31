@@ -601,9 +601,10 @@ fn a_copy_taken_again_follows_the_subtitles_and_keeps_what_is_gone() {
     // What has no original to delete is not on the list of the task.
     assert_eq!(copied.len(), library.len());
 
-    // They go with the copy, and are listed.
-    let listed = delete_by_hand(&world).unwrap();
-    assert_eq!(listed, ["Art/poster.jpg", "notes ñ.nfo"]);
+    // They go with the copy, and are listed as what only the disk has.
+    let (only_disk, differ) = listed_by_hand(&world).unwrap();
+    assert_eq!(only_disk, ["Art/poster.jpg", "notes ñ.nfo"]);
+    assert_eq!(differ, Vec::<String>::new());
     assert_disk_is_empty(&world);
 }
 
@@ -1277,6 +1278,7 @@ fn a_copy_is_not_taken_again_once_the_cleaning_started() {
             // The videos come back as they were: nothing else tells that anything happened.
             world.put(VIDEO_FILE, MOVIE_FILES[0].1);
             world.put(EXTRA, "extra");
+            world.put(SUBTITLE, MOVIE_FILES[1].1);
             let before = tree(&world.disk(""));
             let message = assert_fails(world.archive(), ErrorCode::Conflict);
             assert!(message.contains("already started"), "{message}");
@@ -1360,6 +1362,21 @@ fn delete_by_hand(world: &World) -> Result<Vec<String>, Failure> {
             let differ = plan.differ.iter().map(|p| p.as_str().to_owned()).collect();
             engine.delete(plan)?;
             Ok(differ)
+        },
+    )
+}
+
+/// Deletes by hand and says what the user was shown: what only the disk has, and what the
+/// library has with another content.
+fn listed_by_hand(world: &World) -> Result<(Vec<String>, Vec<String>), Failure> {
+    world.run(
+        |_| {},
+        |engine| {
+            let plan = engine.plan_delete_by_hand(&unit(MOVIE))?;
+            let names = |paths: &[RelPath]| paths.iter().map(|p| p.as_str().to_owned()).collect();
+            let listed = (names(&plan.missing), names(&plan.differ));
+            engine.delete(plan)?;
+            Ok(listed)
         },
     )
 }
@@ -1625,10 +1642,15 @@ fn a_subtitle_that_changed_before_the_confirmation_does_not_stop_it() {
         delete(&world, &task, true).unwrap();
         assert_disk_is_empty(&world);
     }
-    // By hand it is listed, to be shown before the confirmation.
+    // By hand it is listed, to be shown before the confirmation: what only the disk has apart
+    // from what the library has with another content.
     let (world, _) = restored();
     fs::remove_file(world.library(SUBTITLE)).unwrap();
-    assert_eq!(delete_by_hand(&world).unwrap(), ["Film (2001).es.srt"]);
+    rewrite(&world.library(NOTES), "now with words", false);
+    let (only_disk, differ) = listed_by_hand(&world).unwrap();
+    assert_eq!(only_disk, ["Film (2001).es.srt"]);
+    assert_eq!(differ, ["notes ñ.nfo"]);
+    assert_disk_is_empty(&world);
 }
 
 #[test]
@@ -1650,6 +1672,112 @@ fn a_video_is_one_for_the_manifest_or_for_the_app() {
     task.files
         .retain(|f| f.path.as_str() != "Film (2001).es.srt");
     assert_fails(delete(&world, &task, false), ErrorCode::Changed);
+}
+
+/// The task that deletes the copy of the movie, as the web asks for it with the library as it
+/// is now.
+fn delete_task(world: &World) -> DeleteUnit {
+    let mut task = restored().1;
+    let inspected = world.run(
+        |_| {},
+        |engine| inspect(engine.library, &[UnitRef { unit: unit(MOVIE) }]),
+    );
+    task.files = inspected.unwrap().remove(0).files;
+    task
+}
+
+/// A `clean-source` that was cut after it deleted the subtitle, and then the videos back in the
+/// library as they were: only the disk has the subtitle.
+fn cut_after_the_subtitle(by_hand: bool) -> World {
+    let (world, task) = released_by_the_app();
+    assert!(killed_on(&world, "removed", |engine| clean_either(
+        engine, &task, by_hand
+    )));
+    assert!(!world.library(SUBTITLE).exists());
+    assert!(world.library(NOTES).exists());
+    world.put(VIDEO_FILE, MOVIE_FILES[0].1);
+    world.put(EXTRA, "extra");
+    world
+}
+
+#[test]
+fn a_copy_is_kept_until_what_a_cut_cleaning_deleted_is_back() {
+    for by_hand in [false, true] {
+        let world = cut_after_the_subtitle(by_hand);
+        let before = tree(&world.disk(""));
+        let refused = [
+            assert_fails(delete_by_hand(&world), ErrorCode::Changed),
+            assert_fails(
+                delete(&world, &delete_task(&world), true),
+                ErrorCode::Changed,
+            ),
+        ];
+        for message in refused {
+            assert!(message.starts_with(&format!("{SUBTITLE}: ")), "{message}");
+            assert!(message.contains("restore"), "{message}");
+        }
+        let message = assert_fails(world.archive(), ErrorCode::Conflict);
+        assert!(message.contains("with restore"), "{message}");
+        assert_eq!(tree(&world.disk("")), before);
+
+        // Only the subtitle is sent, and the manifest stays as it was.
+        let kept = [VIDEO_FILE, EXTRA, NOTES];
+        let inodes = |world: &World| kept.map(|f| fs::metadata(world.library(f)).unwrap().ino());
+        let were = inodes(&world);
+        let sent = Rc::new(Cell::new(0));
+        let counter = sent.clone();
+        let hook = move |name| counter.set(counter.get() + usize::from(name == "committed"));
+        let back = world.run(hook, |engine| {
+            if by_hand {
+                engine.restore(5, &unit(MOVIE))
+            } else {
+                let units = [UnitRef { unit: unit(MOVIE) }];
+                engine
+                    .restore_copy(5, &units)
+                    .map(|mut units| units.remove(0).files)
+            }
+        });
+        assert_eq!(sent.get(), 1);
+        assert_eq!(inodes(&world), were);
+        assert_back(&world);
+        assert_eq!(tree(&world.disk("")), before);
+
+        if by_hand {
+            assert_eq!(listed_by_hand(&world), Ok((Vec::new(), Vec::new())));
+        } else {
+            let mut task = delete_task(&world);
+            task.files = back.unwrap();
+            delete(&world, &task, true).unwrap();
+        }
+        assert_disk_is_empty(&world);
+        assert_back(&world);
+    }
+}
+
+#[test]
+fn a_file_with_another_content_is_listed_and_does_not_hold_a_cut_cleaning() {
+    // Bazarr got another subtitle since: the user sees that the copy has a different one.
+    let world = cut_after_the_subtitle(true);
+    world.put(SUBTITLE, "Bazarr's new one");
+    let before = tree(&world.library(""));
+    assert_fails(restore(&world), ErrorCode::Conflict);
+    assert_eq!(tree(&world.library("")), before);
+    let (only_disk, differ) = listed_by_hand(&world).unwrap();
+    assert_eq!(only_disk, Vec::<String>::new());
+    assert_eq!(differ, ["Film (2001).es.srt"]);
+    assert_disk_is_empty(&world);
+}
+
+#[test]
+fn what_a_cut_deletion_already_took_does_not_hold_the_rest() {
+    let world = cut_after_the_subtitle(true);
+    // The library lacks it, and there is no copy left to bring back: nothing is there to lose.
+    fs::remove_file(world.disk(SUBTITLE)).unwrap();
+    assert_eq!(
+        listed_by_hand(&world),
+        Ok((vec!["Film (2001).es.srt".to_owned()], Vec::new()))
+    );
+    assert_disk_is_empty(&world);
 }
 
 #[test]

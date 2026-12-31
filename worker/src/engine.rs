@@ -42,8 +42,10 @@ pub struct DeletePlan {
     unit: UnitPath,
     /// The files to delete from the disk. None if the copy is already gone.
     pub delete: Vec<ManifestFile>,
-    /// Files of the copy that the library does not have as they were copied. They do not stop
-    /// the deletion, and go with the copy.
+    /// Files of the copy that the library does not have under their name: only the disk has them.
+    pub missing: Vec<RelPath>,
+    /// Files of the copy that the library has, but not as they were copied. Neither these nor
+    /// the missing ones stop the deletion of a released copy: they go with it.
     pub differ: Vec<RelPath>,
     /// Videos of the copy that the user accepts to lose: only the disk has this version.
     pub replaced: Vec<ManifestFile>,
@@ -200,7 +202,7 @@ impl<'a> Engine<'a> {
             Some(m) if m.release_started => {
                 return Err(conflict(format!(
                     "the deletion of the original of {} already started: finish it with \
-                     clean-source, or discard the copy if its videos came back as they were",
+                     clean-source, or bring what is missing back with restore and discard the copy",
                     unit.as_str()
                 )));
             }
@@ -636,6 +638,22 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Whether the library has a file under the name of each one the disk holds. One that a
+    /// cut deletion of the copy already took is not there to be lost.
+    fn require_back(&self, manifest: &Manifest, listing: &[FileInfo]) -> Result<(), Failure> {
+        for record in &manifest.files {
+            let path = format!("{}/{}", manifest.unit.as_str(), record.path.as_str());
+            if !listing.iter().any(|f| f.path == record.path)
+                && self.disk.metadata(&path)?.is_some()
+            {
+                let why = "the library does not have it and this may be the only copy: bring it \
+                           back with restore";
+                return Err(changed(why).at(&path));
+            }
+        }
+        Ok(())
+    }
+
     /// The web's `clean_source`. What is left in the library because it was not on the
     /// list comes back, relative to the media folder.
     #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
@@ -807,7 +825,9 @@ impl<'a> Engine<'a> {
     fn restore_unit(&mut self, job: u64, unit: &UnitPath) -> Result<Vec<FileInfo>, Failure> {
         self.disk.check()?;
         let manifest = recorded(self.disk, unit)?;
-        if manifest.status != ManifestStatus::Released {
+        // Or a cleaning that did not finish: the library may lack what it deleted, and what it
+        // has is kept.
+        if manifest.status != ManifestStatus::Released && !manifest.release_started {
             return Err(conflict(format!(
                 "{} was never released: the original may still be in the library. \
                  clean-source releases it, delete-archive removes the copy",
@@ -1039,6 +1059,7 @@ impl<'a> Engine<'a> {
         let mut plan = DeletePlan {
             unit: unit.clone(),
             delete: Vec::new(),
+            missing: Vec::new(),
             differ: Vec::new(),
             replaced: Vec::new(),
             videos: Vec::new(),
@@ -1055,6 +1076,11 @@ impl<'a> Engine<'a> {
             return Ok(plan);
         };
         let listing = library_files(self.library, unit)?;
+        // A cleaning that did not finish leaves a `verified` copy that may hold the only one of
+        // what it deleted: nothing of it goes until all of that is back.
+        if manifest.status == ManifestStatus::Verified && manifest.release_started {
+            self.require_back(&manifest, &listing)?;
+        }
         let now = |path: &RelPath| listing.iter().find(|f| f.path == *path);
         let as_recorded =
             |record: &ManifestFile| now(&record.path).filter(|f| as_copied(f, record));
@@ -1106,6 +1132,10 @@ impl<'a> Engine<'a> {
             }
             plan.delete.push(record.clone());
         }
+        (plan.missing, plan.differ) = plan
+            .differ
+            .into_iter()
+            .partition(|path| now(path).is_none());
         plan.seen = listing
             .iter()
             .filter(|f| manifest.files.iter().any(|r| r.path == f.path))

@@ -158,8 +158,14 @@ pub fn delete_archive(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
         let path = format!("{}/{}", unit.as_str(), file.path.as_str());
         println!("{:>10}  {}", gb(file.size), shown(&path));
     }
+    if !plan.missing.is_empty() {
+        println!("Only the disk has these files: deleting them is final.");
+        for path in &plan.missing {
+            println!("  {}", shown(path.as_str()));
+        }
+    }
     if !plan.differ.is_empty() {
-        println!("The library does not have these as they were copied:");
+        println!("The library has these, but not as they were copied:");
         for path in &plan.differ {
             println!("  {}", shown(path.as_str()));
         }

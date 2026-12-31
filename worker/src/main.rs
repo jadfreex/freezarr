@@ -46,7 +46,8 @@ enum Command {
     /// Delete from the library what is safely on the disk. Delete the videos in Sonarr or
     /// Radarr first.
     CleanSource(Unit),
-    /// Copy a released unit back to the library and verify it. The copy stays on the disk.
+    /// Copy a released unit back to the library, or what an unfinished clean-source deleted, and
+    /// verify it. The copy stays on the disk.
     Restore(Unit),
     /// Delete the copy of a unit whose videos are in the library.
     DeleteArchive(Unit),
