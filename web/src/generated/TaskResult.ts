@@ -5,6 +5,4 @@ import type { Output } from "./Output";
 /**
  * `POST /api/worker/tasks/:id/result`.
  */
-export type TaskResult =
-  | { status: "ok"; output: Output }
-  | { status: "failed"; code: ErrorCode; retryable: boolean; message: string };
+export type TaskResult = { "status": "ok", output: Output, } | { "status": "failed", code: ErrorCode, retryable: boolean, message: string, };

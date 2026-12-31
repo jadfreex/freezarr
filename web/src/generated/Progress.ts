@@ -5,12 +5,12 @@ import type { RelPath } from "./RelPath";
 /**
  * `POST /api/worker/tasks/:id/progress`.
  */
-export type Progress = {
-  phase: Phase;
-  bytes_done: number;
-  bytes_total: number;
-  /**
-   * The file in hand, relative to the media folder.
-   */
-  file: RelPath | null;
-};
+export type Progress = { phase: Phase, bytes_done: number, bytes_total: number, 
+/**
+ * The file in hand, relative to the media folder.
+ */
+file: RelPath | null, 
+/**
+ * Why the task is held between two files, if it is.
+ */
+busy: string | null, };

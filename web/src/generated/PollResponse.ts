@@ -2,4 +2,4 @@
 import type { ProtocolVersion } from "./ProtocolVersion";
 import type { Task } from "./Task";
 
-export type PollResponse = { protocol: ProtocolVersion; task: Task | null };
+export type PollResponse = { protocol: ProtocolVersion, task: Task | null, };

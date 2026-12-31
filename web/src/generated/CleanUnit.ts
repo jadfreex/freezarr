@@ -3,11 +3,8 @@ import type { FileInfo } from "./FileInfo";
 import type { Monitoring } from "./Monitoring";
 import type { UnitPath } from "./UnitPath";
 
-export type CleanUnit = {
-  unit: UnitPath;
-  /**
-   * With `sha256`.
-   */
-  files: Array<FileInfo>;
-  monitoring: Monitoring;
-};
+export type CleanUnit = { unit: UnitPath, 
+/**
+ * With `sha256`.
+ */
+files: Array<FileInfo>, monitoring: Monitoring, };

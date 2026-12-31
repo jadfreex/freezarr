@@ -137,6 +137,7 @@ test("a field that is missing or of another type is rejected", () => {
     bytes_done: 1,
     bytes_total: 2,
     file: null,
+    busy: null,
   };
   expect(parseProgress(valid)).toEqual(valid);
   const { file: _, ...missing } = valid;

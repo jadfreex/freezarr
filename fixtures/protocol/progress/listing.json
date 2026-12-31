@@ -1,1 +1,1 @@
-{ "phase": "listing", "bytes_done": 0, "bytes_total": 0, "file": null }
+{ "phase": "listing", "bytes_done": 0, "bytes_total": 0, "file": null, "busy": "backup.service is activating" }

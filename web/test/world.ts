@@ -480,6 +480,7 @@ export class FakeWorker {
       bytes_done: 0,
       bytes_total: 0,
       file: null,
+      busy: null,
     });
     await this.answer(task);
     return task;

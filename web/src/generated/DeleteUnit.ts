@@ -3,15 +3,12 @@ import type { FileInfo } from "./FileInfo";
 import type { RelPath } from "./RelPath";
 import type { UnitPath } from "./UnitPath";
 
-export type DeleteUnit = {
-  unit: UnitPath;
-  tracked: Array<RelPath>;
-  /**
-   * What the last `inspect` returned, also after a restore.
-   */
-  files: Array<FileInfo>;
-  /**
-   * Videos of the copy the user accepts to lose, because the library has another version.
-   */
-  replaced: Array<RelPath>;
-};
+export type DeleteUnit = { unit: UnitPath, tracked: Array<RelPath>, 
+/**
+ * What the last `inspect` returned, also after a restore.
+ */
+files: Array<FileInfo>, 
+/**
+ * Videos of the copy the user accepts to lose, because the library has another version.
+ */
+replaced: Array<RelPath>, };

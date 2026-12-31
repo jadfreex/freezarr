@@ -3,8 +3,4 @@
 /**
  * By number, not by internal id: the id changes if the series is added again.
  */
-export type EpisodeMonitoring = {
-  season: number;
-  episode: number;
-  monitored: boolean;
-};
+export type EpisodeMonitoring = { season: number, episode: number, monitored: boolean, };

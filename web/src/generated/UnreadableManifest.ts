@@ -4,4 +4,4 @@ import type { UnitPath } from "./UnitPath";
 /**
  * A manifest with another schema, an unknown field or broken JSON.
  */
-export type UnreadableManifest = { unit: UnitPath; reason: string };
+export type UnreadableManifest = { unit: UnitPath, reason: string, };

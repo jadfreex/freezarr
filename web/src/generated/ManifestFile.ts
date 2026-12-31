@@ -4,16 +4,12 @@ import type { RelPath } from "./RelPath";
 /**
  * A file of an archived unit. It has no inode: that changes when the file comes back.
  */
-export type ManifestFile = {
-  /**
-   * Relative to the unit.
-   */
-  path: RelPath;
-  size: number;
-  mtime_ns: string;
-  sha256: string;
-  /**
-   * The app knows this file as a video.
-   */
-  tracked: boolean;
-};
+export type ManifestFile = { 
+/**
+ * Relative to the unit.
+ */
+path: RelPath, size: number, mtime_ns: string, sha256: string, 
+/**
+ * The app knows this file as a video.
+ */
+tracked: boolean, };

@@ -2,4 +2,4 @@
 import type { FileInfo } from "./FileInfo";
 import type { UnitPath } from "./UnitPath";
 
-export type UnitFiles = { unit: UnitPath; files: Array<FileInfo> };
+export type UnitFiles = { unit: UnitPath, files: Array<FileInfo>, };

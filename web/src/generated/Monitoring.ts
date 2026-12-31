@@ -4,10 +4,8 @@ import type { EpisodeMonitoring } from "./EpisodeMonitoring";
 /**
  * What Sonarr or Radarr monitored before the original was deleted.
  */
-export type Monitoring = {
-  unit: boolean;
-  /**
-   * Empty for a movie.
-   */
-  episodes: Array<EpisodeMonitoring>;
-};
+export type Monitoring = { unit: boolean, 
+/**
+ * Empty for a movie.
+ */
+episodes: Array<EpisodeMonitoring>, };

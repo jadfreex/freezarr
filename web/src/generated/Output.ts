@@ -7,24 +7,12 @@ import type { UnreadableManifest } from "./UnreadableManifest";
 /**
  * One variant for each kind of task.
  */
-export type Output =
-  | { kind: "inspect"; units: Array<UnitFiles> }
-  | { kind: "archive_copy"; units: Array<UnitFiles> }
-  | { kind: "recheck_source" }
-  | {
-      kind: "clean_source";
-      /**
-       * Not deleted because it was not on the list. Relative to the media folder.
-       */
-      leftover: Array<RelPath>;
-    }
-  | { kind: "restore_copy"; units: Array<UnitFiles> }
-  | { kind: "delete_archive" }
-  | {
-      kind: "list_archives";
-      manifests: Array<Manifest>;
-      /**
-       * The ones that could not be read: a bad one does not hide the rest.
-       */
-      unreadable: Array<UnreadableManifest>;
-    };
+export type Output = { "kind": "inspect", units: Array<UnitFiles>, } | { "kind": "archive_copy", units: Array<UnitFiles>, } | { "kind": "recheck_source", } | { "kind": "clean_source", 
+/**
+ * Not deleted because it was not on the list. Relative to the media folder.
+ */
+leftover: Array<RelPath>, } | { "kind": "restore_copy", units: Array<UnitFiles>, } | { "kind": "delete_archive", } | { "kind": "list_archives", manifests: Array<Manifest>, 
+/**
+ * The ones that could not be read: a bad one does not hide the rest.
+ */
+unreadable: Array<UnreadableManifest>, };

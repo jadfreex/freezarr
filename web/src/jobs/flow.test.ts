@@ -790,6 +790,7 @@ test("a task that goes on keeps its worker taken for on", async () => {
           bytes_done: i,
           bytes_total: 4,
           file: null,
+          busy: null,
         }),
       },
     );

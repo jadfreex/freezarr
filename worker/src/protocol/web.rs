@@ -170,6 +170,8 @@ pub struct Progress {
     pub bytes_total: u64,
     /// The file in hand, relative to the media folder.
     pub file: Option<RelPath>,
+    /// Why the task is held between two files, if it is.
+    pub busy: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
