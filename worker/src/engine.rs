@@ -17,15 +17,18 @@ use crate::archive::{Disk, FILE_MODE, MANIFEST, utc_now};
 use crate::config::Config;
 use crate::fsroot::{Failure, Renamed, mtime_ns, set_modified, system_time};
 use crate::hash::hex;
+use crate::host::Uptime;
 use crate::library::Library;
 use crate::protocol::agent::{MAX_BODY, is_temp_name};
 use crate::protocol::manifest::{
     Ids, Manifest, ManifestFile, ManifestStatus, Monitoring, SchemaVersion, UnitKind,
 };
 use crate::protocol::web::{
-    CleanUnit, CopyUnit, DeleteUnit, ErrorCode, FileInfo, SourceUnit, UnitFiles, UnitMeta, UnitRef,
+    CleanUnit, CopyUnit, DeleteUnit, ErrorCode, FileInfo, Phase, SourceUnit, UnitFiles, UnitMeta,
+    UnitRef,
 };
 use crate::protocol::{RelPath, UnitPath};
+use crate::watch::{Unwatched, Watch};
 
 /// What [`Engine::clean`] is going to do, once everything has been checked.
 pub struct CleanPlan {
@@ -113,6 +116,7 @@ pub struct Engine<'a> {
     disk: &'a Disk,
     library: &'a mut Library,
     settings: Settings,
+    watch: &'a dyn Watch,
     /// Where the tests stop the engine, or change things under its feet.
     #[cfg(test)]
     hook: Box<dyn FnMut(&'static str)>,
@@ -124,9 +128,16 @@ impl<'a> Engine<'a> {
             disk,
             library,
             settings,
+            watch: &Unwatched,
             #[cfg(test)]
             hook: Box::new(|_| {}),
         }
+    }
+
+    /// Who is told of the work and can stop it: the daemon.
+    pub fn watched_by(mut self, watch: &'a dyn Watch) -> Self {
+        self.watch = watch;
+        self
     }
 
     #[cfg(not(test))]
@@ -138,7 +149,6 @@ impl<'a> Engine<'a> {
     }
 
     /// The web's `archive_copy`. The files of each unit come back with their SHA-256.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
     pub fn archive_copy(
         &mut self,
         job: u64,
@@ -178,7 +188,26 @@ impl<'a> Engine<'a> {
     ) -> Result<Vec<FileInfo>, Failure> {
         require_unit(unit)?;
         let result = self.copy_unit(job, unit, meta, tracked, known);
+        if was_cancelled(&result) {
+            self.discard_copy(unit);
+        }
         self.blame_disk(result)
+    }
+
+    /// Takes from the disk the temporaries of a copy that was cancelled. No file of it had
+    /// its name yet. A disk that is gone keeps them until the unit is copied or discarded.
+    fn discard_copy(&self, unit: &UnitPath) {
+        let discarded = self
+            .disk
+            .check()
+            .and_then(|()| self.disk.remove_temporaries(unit.as_str(), &[]))
+            .and_then(|()| self.disk.prune(unit));
+        if let Err(e) = discarded {
+            eprintln!(
+                "cannot remove the temporaries of {}: {e}",
+                shown(unit.as_str())
+            );
+        }
     }
 
     fn copy_unit(
@@ -210,6 +239,7 @@ impl<'a> Engine<'a> {
         }
         self.step("checked");
 
+        self.watch.next(Phase::Listing, unit.as_str())?;
         let files = library_files(self.library, unit)?;
         if files.is_empty() {
             let message = format!("there is nothing to archive in {}", unit.as_str());
@@ -246,6 +276,10 @@ impl<'a> Engine<'a> {
         let mut missing = 0_u64;
         for (file, path, temp, resume) in &planned {
             let replaceable = earlier.replaceable.iter().find(|r| r.path == file.path);
+            // Something under its name is read on both sides.
+            if self.disk.metadata(path)?.is_some() {
+                self.watch.next(Phase::Verifying, path)?;
+            }
             let action = self
                 .action(path, file, replaceable)
                 .map_err(|e| e.at(path))?;
@@ -267,9 +301,11 @@ impl<'a> Engine<'a> {
             let sha256 = match action {
                 Action::Keep(sha256) => {
                     self.disk.remove_file(temp)?;
+                    self.watch.moved(file.size)?;
                     sha256.clone()
                 }
                 Action::Copy(_) => {
+                    self.watch.next(Phase::Copying, path)?;
                     eprintln!("copying {} ({})", shown(path), gb(file.size));
                     self.stage(unit, path, temp, file, *resume)
                         .map_err(|e| e.at(path))?
@@ -289,9 +325,12 @@ impl<'a> Engine<'a> {
         }
         self.step("copied");
 
+        self.watch.phase(Phase::Listing);
         if !same_files(&library_files(self.library, unit)?, &files) {
             return Err(changed("the unit changed while it was being copied"));
         }
+        // Verifying the last file may have taken long: a cancel heard meanwhile stops here.
+        self.watch.moved(0)?;
         // Only now, with all of them verified, does any file take its name: a copy that is cut
         // or given up before this leaves temporaries alone, which the next one makes again.
         for ((file, path, temp, _), action) in planned.iter().zip(&actions) {
@@ -426,8 +465,10 @@ impl<'a> Engine<'a> {
         let mut resume = resume;
         let mut retried = false;
         let sha256 = loop {
+            self.watch.phase(Phase::Copying);
             let received = self.download(&source, temp, file.size, resume)?;
             self.step("received");
+            self.watch.phase(Phase::Verifying);
             let there = self.library.hash(&source)?;
             let here = self.disk.hash(temp)?;
             if received == there && received == here {
@@ -517,6 +558,7 @@ impl<'a> Engine<'a> {
             }
         }
         file.set_len(done)?;
+        self.watch.moved(done)?;
 
         let (from, started) = (done, Instant::now());
         while done < size {
@@ -530,8 +572,10 @@ impl<'a> Engine<'a> {
             }
             file.write_all_at(block, done)?;
             hash.update(block);
-            done += block.len() as u64;
+            let len = block.len() as u64;
+            done += len;
             self.step("block");
+            self.watch.moved(len)?;
             thread::sleep(pause(
                 done - from,
                 started.elapsed(),
@@ -573,18 +617,28 @@ impl<'a> Engine<'a> {
     /// Whether originals and copies are still as they were copied, before the originals are
     /// deleted. With `rehash`, the copies are read again. With `release_started`,
     /// some of the originals may be gone already. Deletes nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
+    ///
+    /// Returns when the last look at the originals began: what it says of them is no newer
+    /// than that.
     pub fn recheck_source(
         &mut self,
         units: &[SourceUnit],
         rehash: bool,
         release_started: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<Uptime, Failure> {
         for unit in units {
             let result = self.recheck_unit(unit, rehash, release_started);
             self.blame_disk(result)?;
         }
-        Ok(())
+        // What was checked before a wait is not good after it: a file or the machine may
+        // have kept this waiting. All is looked at once more, waiting for nothing.
+        let looked = Uptime::now();
+        self.watch.phase(Phase::Listing);
+        for unit in units {
+            let result = self.compare_source(unit, release_started);
+            self.blame_disk(result)?;
+        }
+        Ok(looked)
     }
 
     fn recheck_unit(
@@ -595,6 +649,31 @@ impl<'a> Engine<'a> {
     ) -> Result<(), Failure> {
         let unit = &source.unit;
         require_unit(unit)?;
+        self.disk.check()?;
+        self.watch.next(Phase::Listing, unit.as_str())?;
+        let records = self.compare_source(source, release_started)?;
+        if rehash {
+            for record in records {
+                self.disk.check()?;
+                let path = format!("{}/{}", unit.as_str(), record.path.as_str());
+                self.watch.next(Phase::Verifying, &path)?;
+                if self.disk.hash(&path)? != record.sha256 {
+                    return Err(changed("the copy has another content now").at(&path));
+                }
+                self.watch.moved(record.size)?;
+            }
+        }
+        self.disk.check()
+    }
+
+    /// Compares without reading any content: the originals are those of the list, and the disk holds
+    /// each of them with its size. Returns their records.
+    fn compare_source(
+        &mut self,
+        source: &SourceUnit,
+        release_started: bool,
+    ) -> Result<Vec<ManifestFile>, Failure> {
+        let unit = &source.unit;
         self.disk.check()?;
         let manifest = recorded(self.disk, unit)?;
         let listing = library_files(self.library, unit)?;
@@ -615,17 +694,13 @@ impl<'a> Engine<'a> {
                 unit.as_str()
             )));
         }
-        for file in &source.files {
-            let record = self.require_copy(&manifest, file)?;
-            if rehash {
-                self.disk.check()?;
-                let path = format!("{}/{}", unit.as_str(), record.path.as_str());
-                if self.disk.hash(&path)? != record.sha256 {
-                    return Err(changed("the copy has another content now").at(&path));
-                }
-            }
-        }
-        self.disk.check()
+        let records = source
+            .files
+            .iter()
+            .map(|file| self.require_copy(&manifest, file).cloned())
+            .collect::<Result<_, _>>()?;
+        self.disk.check()?;
+        Ok(records)
     }
 
     /// The record of a file of the list, whose copy is on the disk with its size.
@@ -672,7 +747,6 @@ impl<'a> Engine<'a> {
 
     /// The web's `clean_source`. What is left in the library because it was not on the
     /// list comes back, relative to the media folder.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
     pub fn clean_source(&mut self, job: u64, units: &[CleanUnit]) -> Result<Vec<RelPath>, Failure> {
         let mut plans = Vec::new();
         for unit in units {
@@ -692,6 +766,7 @@ impl<'a> Engine<'a> {
         require_unit(unit)?;
         self.disk.check()?;
         let manifest = recorded(self.disk, unit)?;
+        self.watch.phase(Phase::Listing);
         let listing = library_files(self.library, unit)?;
         // A video is deleted by Sonarr or Radarr, never here.
         require_no_video(&manifest, &listing)?;
@@ -797,6 +872,7 @@ impl<'a> Engine<'a> {
             // Without the disk, no more originals are deleted.
             self.disk.check()?;
             let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+            self.watch.deleting(&path);
             self.library
                 .remove(&rel(&path)?, file)
                 .map_err(|e| e.at(&path))?;
@@ -819,7 +895,6 @@ impl<'a> Engine<'a> {
     }
 
     /// The web's `restore_copy`. Each file comes back with the SHA-256 it was verified with.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
     pub fn restore_copy(&mut self, job: u64, units: &[UnitRef]) -> Result<Vec<UnitFiles>, Failure> {
         let mut done = Vec::new();
         for UnitRef { unit } in units {
@@ -835,7 +910,30 @@ impl<'a> Engine<'a> {
     pub fn restore(&mut self, job: u64, unit: &UnitPath) -> Result<Vec<FileInfo>, Failure> {
         require_unit(unit)?;
         let result = self.restore_unit(job, unit);
+        if was_cancelled(&result) {
+            self.discard_restore(unit);
+        }
         self.blame_disk(result)
+    }
+
+    /// Takes from the library the temporaries of a restore that was cancelled. The files
+    /// that already have their names stay, on both sides.
+    fn discard_restore(&mut self, unit: &UnitPath) {
+        let mut discard = || -> Result<(), Failure> {
+            for file in self.library.list(&rel(unit.as_str())?)? {
+                let path = format!("{}/{}", unit.as_str(), file.path.as_str());
+                if is_temp_name(name_of(&path)) {
+                    self.library.remove(&rel(&path)?, &file)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = discard() {
+            eprintln!(
+                "cannot remove the temporaries of {}: {e}",
+                shown(unit.as_str())
+            );
+        }
     }
 
     fn restore_unit(&mut self, job: u64, unit: &UnitPath) -> Result<Vec<FileInfo>, Failure> {
@@ -851,6 +949,7 @@ impl<'a> Engine<'a> {
             )));
         }
         // With its temporaries: they say how far an earlier attempt got.
+        self.watch.next(Phase::Listing, unit.as_str())?;
         let listing = self.library.list(&rel(unit.as_str())?)?;
         let full = |path: &RelPath| format!("{}/{}", unit.as_str(), path.as_str());
         self.step("listed");
@@ -861,10 +960,12 @@ impl<'a> Engine<'a> {
         for record in &manifest.files {
             let path = full(&record.path);
             if let Some(there) = listing.iter().find(|f| f.path == record.path) {
+                self.watch.next(Phase::Verifying, &path)?;
                 if there.size != record.size || self.library.hash(&rel(&path)?)? != record.sha256 {
                     return Err(conflict("the library has another file under this name").at(&path));
                 }
                 if there.mtime_ns == record.mtime_ns {
+                    self.watch.moved(record.size)?;
                     continue;
                 }
             }
@@ -893,10 +994,12 @@ impl<'a> Engine<'a> {
         }
         for (record, path, temp, kept) in &pending {
             self.disk.check()?;
+            self.watch.next(Phase::Copying, path)?;
             eprintln!("restoring {} ({})", shown(path), gb(record.size));
             if let Some((folder, _)) = path.rsplit_once('/') {
                 self.library.mkdir(&rel(folder)?)?;
             }
+            self.watch.moved(*kept)?;
             self.upload(path, temp, record, *kept)
                 .map_err(|e| e.at(path))?;
         }
@@ -934,9 +1037,11 @@ impl<'a> Engine<'a> {
         let mut offset = kept;
         let mut retried = false;
         loop {
+            self.watch.phase(Phase::Copying);
             self.send(&source, &temp, offset, record.size)?;
             self.step("sent");
             self.disk.check()?;
+            self.watch.phase(Phase::Verifying);
             let committed = self.library.commit(
                 &temp,
                 &destination,
@@ -983,6 +1088,7 @@ impl<'a> Engine<'a> {
             self.library.write(temp, done, &block[..len])?;
             done += len as u64;
             self.step("block");
+            self.watch.moved(len as u64)?;
             thread::sleep(pause(
                 done - offset,
                 started.elapsed(),
@@ -1005,7 +1111,6 @@ impl<'a> Engine<'a> {
     }
 
     /// The web's `delete_archive`: checks every unit, and then deletes the copies.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
     pub fn delete_archive(&mut self, units: &[DeleteUnit], rehash: bool) -> Result<(), Failure> {
         let mut plans = Vec::new();
         for DeleteUnit {
@@ -1093,6 +1198,7 @@ impl<'a> Engine<'a> {
             }
             return Ok(plan);
         };
+        self.watch.phase(Phase::Listing);
         let listing = library_files(self.library, unit)?;
         // A cleaning that did not finish leaves a `verified` copy that may hold the only one of
         // what it deleted: nothing of it goes until all of that is back.
@@ -1133,6 +1239,9 @@ impl<'a> Engine<'a> {
         }
         for record in &manifest.files {
             let path = full(&record.path);
+            if rehash {
+                self.watch.next(Phase::Verifying, &path)?;
+            }
             match as_recorded(record) {
                 Some(_) if rehash && self.library.hash(&rel(&path)?)? != record.sha256 => {
                     return Err(changed("the library has another content now").at(&path));
@@ -1140,6 +1249,9 @@ impl<'a> Engine<'a> {
                 Some(_) => {}
                 None if replaced.contains(&record.path) => plan.replaced.push(record.clone()),
                 None => plan.differ.push(record.path.clone()),
+            }
+            if rehash {
+                self.watch.moved(record.size)?;
             }
             // Only what was copied is deleted.
             let Some(copy) = self.disk.metadata(&path)? else {
@@ -1188,6 +1300,7 @@ impl<'a> Engine<'a> {
             for record in &plan.delete {
                 self.disk.check()?;
                 let path = format!("{unit}/{}", record.path.as_str());
+                self.watch.deleting(&path);
                 self.disk.remove_file(&path)?;
                 self.step("deleted");
             }
@@ -1205,6 +1318,10 @@ impl<'a> Engine<'a> {
     fn blame_disk<T>(&self, result: Result<T, Failure>) -> Result<T, Failure> {
         result.map_err(|e| self.disk.check().err().unwrap_or(e))
     }
+}
+
+fn was_cancelled<T>(result: &Result<T, Failure>) -> bool {
+    matches!(result, Err(failure) if failure.code == ErrorCode::Cancelled)
 }
 
 /// Whether a file of the library has the size and the date of its record.

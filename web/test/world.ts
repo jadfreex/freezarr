@@ -23,6 +23,15 @@ export interface LibraryFile {
   content: string;
 }
 
+/** The files of the library by path: in memory, or a folder that a real agent serves. */
+export interface Shelf extends Iterable<[string, LibraryFile]> {
+  get(path: string): LibraryFile | undefined;
+  set(path: string, file: LibraryFile): unknown;
+  has(path: string): boolean;
+  delete(path: string): unknown;
+  keys(): Iterable<string>;
+}
+
 export interface Copy {
   manifest: Manifest;
   /** By path in the unit. */
@@ -69,7 +78,7 @@ const isVideo = (path: string) => path.endsWith(".mkv");
 
 export class World {
   now = 1_000_000_000_000;
-  library = new Map<string, LibraryFile>();
+  constructor(readonly library: Shelf = new Map<string, LibraryFile>()) {}
   disk = new Map<string, Copy>();
   unreadable: { unit: string; reason: string }[] = [];
   movies: FakeMovie[] = [];

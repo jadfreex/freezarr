@@ -295,6 +295,23 @@ describe("a job waits, says why, and goes on by itself", () => {
     expect(copies).toHaveLength(2);
   });
 
+  // As the worker says it of an `ok` that it could not deliver in time.
+  test("a recheck that expired is asked for again, deleting nothing", async () => {
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    await home.until(id, "awaiting_confirmation");
+    home.worker.fails.set("recheck_source", { code: "busy", retryable: true });
+    const rechecks = () =>
+      home.worker.tasks.filter((t) => t.kind === "recheck_source").length;
+    await home.confirm(id);
+    const stopped = await home.until(id, waiting("busy"));
+    expect([stopped.state, rechecks()]).toEqual(["rechecking", 1]);
+    await home.until(id, () => rechecks() === 2);
+    expect(home.world.library.has(VIDEO)).toBe(true);
+    expect(home.world.library.has(WORDS)).toBe(true);
+    await home.until(id, "done");
+  });
+
   test("seeding", async () => {
     const movie = home.world.addMovie();
     home.world.library.get(VIDEO)!.nlink = 2;
@@ -374,20 +391,29 @@ describe("a job waits, says why, and goes on by itself", () => {
     const movie = home.world.addMovie();
     const id = await home.archiveMovie(movie.id);
     home.worker.on = false;
-    const response = await fetch(
-      `http://127.0.0.1:${home.port}/api/worker/poll`,
-      {
+    const poll = (protocol: number) =>
+      fetch(`http://127.0.0.1:${home.port}/api/worker/poll`, {
         method: "POST",
         headers: { authorization: home.bearer },
-        body: JSON.stringify({ protocol: 2, anything: true }),
-      },
-    );
+        body: JSON.stringify({ protocol, anything: true }),
+      });
+    const response = await poll(2);
     expect(response.status).toBe(426);
     expect(await response.json()).toEqual({ protocol: 1, task: null });
+    // Which side to update, said once however often it asks.
+    await poll(2);
+    expect(home.logs.filter((line) => line.includes("protocol"))).toEqual([
+      "freezarr: the worker speaks protocol 2 and this web 1: update the web",
+    ]);
     await home.until(id, waiting("worker_offline"));
     expect(home.db.query("SELECT protocol FROM worker").get()).toEqual({
       protocol: 2,
     });
+    // An older one.
+    expect((await poll(0)).status).toBe(426);
+    expect(home.logs).toContain(
+      "freezarr: the worker speaks protocol 0 and this web 1: update the worker",
+    );
   });
 });
 

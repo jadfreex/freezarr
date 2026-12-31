@@ -285,8 +285,14 @@ impl Root {
     /// Bytes that the user running this can still write on the filesystem where `dir` is, or
     /// would be once created.
     pub fn free_bytes(&self, dir: &str) -> Result<u64, Errno> {
+        Ok(self.space(dir)?.0)
+    }
+
+    /// [`Root::free_bytes`] and the size of that filesystem.
+    pub fn space(&self, dir: &str) -> Result<(u64, u64), Errno> {
         let filesystem = fstatvfs(self.closest_folder(dir)?)?;
-        Ok(filesystem.f_bavail.saturating_mul(filesystem.f_frsize))
+        let bytes = |blocks: u64| blocks.saturating_mul(filesystem.f_frsize);
+        Ok((bytes(filesystem.f_bavail), bytes(filesystem.f_blocks)))
     }
 
     /// `dir`, or the closest folder above it that is there, down to the root.

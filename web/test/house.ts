@@ -14,7 +14,7 @@ import { Runner } from "../src/jobs/runner";
 import { type Job, jobById } from "../src/jobs/store";
 import { eventsOf } from "../src/events";
 import { serve } from "../src/server";
-import { BOT, FakeWorker, PREFIX, World } from "./world";
+import { BOT, FakeWorker, PREFIX, type Shelf, World } from "./world";
 
 export const ORIGIN = "https://freezarr.example.com";
 const PASSWORD = "correct horse";
@@ -33,10 +33,12 @@ export interface Options {
   env?: Record<string, string>;
   /** Changes the clients of the apps, as to cut the web in the middle of a call. */
   wrap?: (apps: Apps) => Apps;
+  /** Where the library is, if not in memory. */
+  library?: Shelf;
 }
 
 export async function house(options: Options = {}) {
-  const world = new World();
+  const world = new World(options.library);
   const apps = world.serve();
   const at = (app: string) => `http://127.0.0.1:${apps.port}/${app}`;
   const dir = mkdtempSync(join(tmpdir(), "freezarr-jobs."));

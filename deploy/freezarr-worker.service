@@ -1,0 +1,20 @@
+# The worker as a systemd user service. It reads ~/.config/freezarr/worker.toml.
+#
+#   cp freezarr-worker.service ~/.config/systemd/user/
+#   systemctl --user enable --now freezarr-worker
+#   loginctl enable-linger        # so that it also runs with no session open
+
+[Unit]
+Description=freezarr worker
+
+[Service]
+ExecStart=/usr/local/bin/freezarr-worker daemon
+Restart=on-failure
+RestartSec=30
+# The copies give way to anything else that uses the machine or the disks.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

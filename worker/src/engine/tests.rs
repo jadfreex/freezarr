@@ -74,6 +74,16 @@ impl World {
         hook: impl FnMut(&'static str) + 'static,
         work: impl FnOnce(&mut Engine) -> T,
     ) -> T {
+        self.run_watched(&Unwatched, hook, work)
+    }
+
+    /// As `run`, with `watch` following the work.
+    fn run_watched<T>(
+        &self,
+        watch: &dyn Watch,
+        hook: impl FnMut(&'static str) + 'static,
+        work: impl FnOnce(&mut Engine) -> T,
+    ) -> T {
         let disk = Disk::open(&self.disk(""), &self.id).unwrap();
         let mut library = library::in_process(&self.library(""));
         let settings = Settings {
@@ -82,7 +92,7 @@ impl World {
             bandwidth: 0,
             block: 4,
         };
-        let mut engine = Engine::new(&disk, &mut library, settings);
+        let mut engine = Engine::new(&disk, &mut library, settings).watched_by(watch);
         engine.hook = Box::new(hook);
         work(&mut engine)
     }
@@ -2599,4 +2609,380 @@ fn a_video_of_an_episode_that_was_already_there_is_no_other_version_of_it() {
             }
         }
     }
+}
+
+// What the daemon is told of the work, and how it stops it.
+
+/// Keeps what it is told of the work, and cancels it once `until` bytes are done.
+struct Watched {
+    until: u64,
+    done: Cell<u64>,
+    phases: RefCell<Vec<Phase>>,
+    deleted: RefCell<Vec<String>>,
+}
+
+impl Watched {
+    fn cancelled_after(until: u64) -> Self {
+        Self {
+            until,
+            done: Cell::new(0),
+            phases: RefCell::default(),
+            deleted: RefCell::default(),
+        }
+    }
+
+    fn never() -> Self {
+        Self::cancelled_after(u64::MAX)
+    }
+
+    fn stop(&self) -> Result<(), Failure> {
+        if self.done.get() < self.until {
+            return Ok(());
+        }
+        Err(Failure::new(ErrorCode::Cancelled, "made up"))
+    }
+
+    /// The bytes since the last time, which start over.
+    fn counted(&self) -> u64 {
+        self.done.replace(0)
+    }
+}
+
+impl Watch for Watched {
+    fn next(&self, phase: Phase, _: &str) -> Result<(), Failure> {
+        self.stop()?;
+        self.phase(phase);
+        Ok(())
+    }
+
+    fn phase(&self, phase: Phase) {
+        self.phases.borrow_mut().push(phase);
+    }
+
+    fn deleting(&self, path: &str) {
+        self.deleted.borrow_mut().push(path.to_owned());
+    }
+
+    fn moved(&self, bytes: u64) -> Result<(), Failure> {
+        self.done.set(self.done.get() + bytes);
+        self.stop()
+    }
+}
+
+/// The bytes of the movie.
+const MOVIE_BYTES: u64 = 45;
+
+/// What the web asks to copy of the movie.
+fn copy_task(world: &World) -> CopyUnit {
+    let listed = world.run(
+        |_| {},
+        |engine| inspect(engine.library, &[UnitRef { unit: unit(MOVIE) }]).unwrap(),
+    );
+    CopyUnit {
+        unit: unit(MOVIE),
+        meta: meta_by_hand(&unit(MOVIE)),
+        tracked: vec![rel("Film (2001).mkv").unwrap()],
+        files: listed[0].files.clone(),
+    }
+}
+
+fn copy_watched(world: &World, task: &CopyUnit, watch: &Watched) -> Result<(), Failure> {
+    let units = std::slice::from_ref(task);
+    world
+        .run_watched(watch, |_| {}, |engine| engine.archive_copy(9, units))
+        .map(drop)
+}
+
+fn assert_no_temporary(dir: &Path) {
+    let found = tree(dir);
+    assert!(!found.keys().any(|name| name.contains(".tmp")), "{found:?}");
+}
+
+#[test]
+fn a_cancelled_copy_leaves_nothing_on_the_disk() {
+    // In the middle of each of the files, and at the very last byte.
+    for until in [1, 6, 20, MOVIE_BYTES] {
+        let world = World::with_movie();
+        let before = tree(&world.library(""));
+        let task = copy_task(&world);
+        let result = copy_watched(&world, &task, &Watched::cancelled_after(until));
+        assert_fails(result, ErrorCode::Cancelled);
+        assert_disk_is_empty(&world);
+        assert_eq!(tree(&world.library("")), before);
+        copy_watched(&world, &task, &Watched::never()).unwrap();
+        assert_archived(&world);
+    }
+}
+
+#[test]
+fn a_cancelled_second_copy_leaves_the_first_as_it_was() {
+    let world = World::with_movie();
+    world.archive().unwrap();
+    let before = tree(&world.disk(""));
+    world.put(&format!("{MOVIE}/new.srt"), "one more subtitle");
+    let task = copy_task(&world);
+    // Past what is kept from the first copy, inside the new file.
+    let watch = Watched::cancelled_after(MOVIE_BYTES + 6);
+    assert_fails(copy_watched(&world, &task, &watch), ErrorCode::Cancelled);
+    assert_eq!(tree(&world.disk("")), before);
+}
+
+#[test]
+fn a_cancelled_restore_leaves_no_temporary_in_the_library() {
+    for until in [1, 6, 20] {
+        let world = released();
+        let watch = Watched::cancelled_after(until);
+        let result = world.run_watched(&watch, |_| {}, |engine| engine.restore(5, &unit(MOVIE)));
+        assert_fails(result, ErrorCode::Cancelled);
+        assert_no_temporary(&world.library(""));
+        // What has its name already is as it was.
+        let original = files(&World::with_movie().library(""));
+        for (name, file) in files(&world.library("")) {
+            assert_eq!(original.get(&name), Some(&file), "{name}");
+        }
+        restore(&world).unwrap();
+        assert_back(&world);
+    }
+}
+
+#[test]
+fn nothing_stops_a_deletion() {
+    // It would stop anything that asked.
+    let watch = Watched::cancelled_after(0);
+    let (world, task) = released_by_the_app();
+    let units = std::slice::from_ref(&task);
+    let left = world.run_watched(&watch, |_| {}, |engine| engine.clean_source(3, units));
+    assert!(left.unwrap().is_empty());
+    assert_eq!(watch.deleted.take(), [SUBTITLE, NOTES]);
+
+    let (world, task) = restored();
+    let units = std::slice::from_ref(&task);
+    world
+        .run_watched(&watch, |_| {}, |engine| engine.delete_archive(units, false))
+        .unwrap();
+    assert_disk_is_empty(&world);
+    assert_eq!(watch.deleted.take().len(), MOVIE_FILES.len());
+}
+
+#[test]
+fn every_byte_of_a_task_is_counted_once() {
+    let watch = Watched::never();
+    let world = World::with_movie();
+    let task = copy_task(&world);
+    // Cut after the first block and continued: what was there already counts too.
+    let units = std::slice::from_ref(&task);
+    assert!(killed_on(&world, "block", |engine| engine.archive_copy(9, units)));
+    copy_watched(&world, &task, &watch).unwrap();
+    assert_eq!(watch.counted(), MOVIE_BYTES);
+    let phases = watch.phases.take();
+    for phase in [Phase::Listing, Phase::Copying, Phase::Verifying] {
+        assert!(phases.contains(&phase), "{phase:?} in {phases:?}");
+    }
+    // Nothing to send again.
+    copy_watched(&world, &task, &watch).unwrap();
+    assert_eq!(watch.counted(), MOVIE_BYTES);
+
+    let source = SourceUnit {
+        unit: unit(MOVIE),
+        files: clean_task(&world, MOVIE).files,
+    };
+    let units = std::slice::from_ref(&source);
+    world
+        .run_watched(
+            &watch,
+            |_| {},
+            |engine| engine.recheck_source(units, true, false),
+        )
+        .unwrap();
+    assert_eq!(watch.counted(), MOVIE_BYTES);
+
+    let world = released();
+    world
+        .run_watched(&watch, |_| {}, |engine| engine.restore(5, &unit(MOVIE)))
+        .unwrap();
+    assert_eq!(watch.counted(), MOVIE_BYTES);
+
+    let (world, task) = restored();
+    let units = std::slice::from_ref(&task);
+    world
+        .run_watched(&watch, |_| {}, |engine| engine.delete_archive(units, true))
+        .unwrap();
+    assert_eq!(watch.counted(), MOVIE_BYTES);
+}
+
+#[test]
+fn a_cancelled_restore_deletes_only_temporaries() {
+    let world = released();
+    // Not of the copy, and already in the folder.
+    let other = format!("{MOVIE}/poster.jpg");
+    world.put(&other, "not of the copy");
+    // In the middle of the second file: the first has its name already.
+    let watch = Watched::cancelled_after(6);
+    let result = world.run_watched(&watch, |_| {}, |engine| engine.restore(5, &unit(MOVIE)));
+    assert_fails(result, ErrorCode::Cancelled);
+    assert_no_temporary(&world.library(""));
+    assert!(world.library(&other).exists());
+    assert!(world.library(EXTRA).exists());
+}
+
+/// Cancels once the `nth` copied file starts being verified, and not before.
+struct CancelledVerifying {
+    nth: usize,
+    verified: Cell<usize>,
+}
+
+impl CancelledVerifying {
+    fn stop(&self) -> Result<(), Failure> {
+        if self.verified.get() < self.nth {
+            return Ok(());
+        }
+        Err(Failure::new(ErrorCode::Cancelled, "made up"))
+    }
+}
+
+impl Watch for CancelledVerifying {
+    fn next(&self, _: Phase, _: &str) -> Result<(), Failure> {
+        self.stop()
+    }
+
+    fn phase(&self, phase: Phase) {
+        let verifying = usize::from(phase == Phase::Verifying);
+        self.verified.set(self.verified.get() + verifying);
+    }
+
+    fn moved(&self, _: u64) -> Result<(), Failure> {
+        self.stop()
+    }
+}
+
+#[test]
+fn a_copy_cancelled_while_its_last_file_is_verified_leaves_nothing() {
+    let world = World::with_movie();
+    let task = copy_task(&world);
+    let watch = CancelledVerifying {
+        nth: MOVIE_FILES.len(),
+        verified: Cell::new(0),
+    };
+    let units = std::slice::from_ref(&task);
+    let result = world.run_watched(&watch, |_| {}, |engine| engine.archive_copy(9, units));
+    assert_fails(result, ErrorCode::Cancelled);
+    assert_disk_is_empty(&world);
+}
+
+// What was checked before a wait is not good after it.
+
+/// Does something each time a file or a unit is next, as whoever changes things during a wait.
+struct Meddled<F: Fn(Phase, &str)>(F);
+
+impl<F: Fn(Phase, &str)> Watch for Meddled<F> {
+    fn next(&self, phase: Phase, path: &str) -> Result<(), Failure> {
+        (self.0)(phase, path);
+        Ok(())
+    }
+}
+
+/// The movie and a season, copied and with their originals still there, as a recheck gets them.
+fn rechecked_units(world: &World, paths: &[&str]) -> Vec<SourceUnit> {
+    world.put(&format!("{SEASON}/Show - S01E01.mkv"), "first episode");
+    paths
+        .iter()
+        .map(|path| {
+            let task = clean_task(world, path);
+            SourceUnit {
+                unit: task.unit,
+                files: task.files,
+            }
+        })
+        .collect()
+}
+
+fn recheck_watched(
+    world: &World,
+    watch: &dyn Watch,
+    units: &[SourceUnit],
+    rehash: bool,
+) -> Result<(), Failure> {
+    world
+        .run_watched(
+            watch,
+            |_| {},
+            |engine| engine.recheck_source(units, rehash, false),
+        )
+        .map(drop)
+}
+
+/// The same size as the video had, under the same name.
+const OTHER_VIDEO: &str = "another video, of thirty bytes";
+
+#[test]
+fn a_video_replaced_while_a_recheck_reads_the_copy_is_noticed() {
+    let world = World::with_movie();
+    let units = rechecked_units(&world, &[MOVIE]);
+    recheck_watched(&world, &Unwatched, &units, true).unwrap();
+    let video = world.library(VIDEO_FILE);
+    let watch = Meddled(|phase, _: &str| {
+        if phase == Phase::Verifying {
+            rewrite(&video, OTHER_VIDEO, false);
+        }
+    });
+    let message = assert_fails(
+        recheck_watched(&world, &watch, &units, true),
+        ErrorCode::Changed,
+    );
+    assert!(message.contains("Film (2001).mkv"), "{message}");
+}
+
+#[test]
+fn a_video_replaced_while_a_recheck_waits_for_the_next_unit_is_noticed() {
+    let world = World::with_movie();
+    let units = rechecked_units(&world, &[MOVIE, SEASON]);
+    recheck_watched(&world, &Unwatched, &units, false).unwrap();
+    let video = world.library(VIDEO_FILE);
+    let watch = Meddled(|_, path: &str| {
+        if path == SEASON {
+            rewrite(&video, OTHER_VIDEO, false);
+        }
+    });
+    assert_fails(
+        recheck_watched(&world, &watch, &units, false),
+        ErrorCode::Changed,
+    );
+}
+
+// The last pass has the rules of `release_started` of the first one. Before any deletion, a
+// file that arrived is a change.
+#[test]
+fn an_upgrade_that_arrives_while_a_recheck_reads_the_copy_is_noticed() {
+    let world = World::with_movie();
+    let units = rechecked_units(&world, &[MOVIE]);
+    let video = world.library(VIDEO_FILE);
+    let upgrade = world.library(&format!("{MOVIE}/Film (2001) 2160p.mkv"));
+    let watch = Meddled(|phase, _: &str| {
+        if phase == Phase::Verifying && video.exists() {
+            fs::remove_file(&video).unwrap();
+            fs::write(&upgrade, "a better video").unwrap();
+        }
+    });
+    let message = assert_fails(
+        recheck_watched(&world, &watch, &units, true),
+        ErrorCode::Changed,
+    );
+    assert!(message.contains("2160p"), "{message}");
+}
+
+#[test]
+fn a_copy_that_goes_while_a_recheck_waits_is_noticed() {
+    let world = World::with_movie();
+    let units = rechecked_units(&world, &[MOVIE, SEASON]);
+    let copy = world.disk(VIDEO_FILE);
+    let watch = Meddled(|_, path: &str| {
+        if path == SEASON {
+            fs::remove_file(&copy).unwrap();
+        }
+    });
+    let message = assert_fails(
+        recheck_watched(&world, &watch, &units, false),
+        ErrorCode::Changed,
+    );
+    assert!(message.contains("the copy is missing"), "{message}");
 }
