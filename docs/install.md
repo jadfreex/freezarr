@@ -49,6 +49,8 @@ Copy the binary to **both** machines, at `/usr/local/bin/freezarr-worker`:
 sudo install -m 755 freezarr-worker /usr/local/bin/freezarr-worker
 ```
 
+Copy the `deploy` folder to **both** machines too: the library host needs `compose.example.yml`, and the disk host `worker.example.toml` and `freezarr-worker.service`. The commands of steps 4 and 5 are run from the folder that holds `deploy`.
+
 Load the image on the library host. No registry is needed:
 
 ```bash
@@ -78,10 +80,14 @@ ls -ld /srv/media /srv/media/movies /srv/media/tv   # group media, writable by t
 
 If the folders are not writable by the group, fix that before going on: the agent cannot delete or bring back what it cannot write.
 
-In `~freezarr/.ssh/authorized_keys` (the folder with mode 700, the file with mode 600, both owned by `freezarr`), add the public key of the disk host **in one line**, with these words before it:
+Give it the public key of the disk host, with these words before it, **all in one line**. Replace `ssh-ed25519 AAAA… freezarr` with the line that `cat ~/.ssh/id_freezarr.pub` showed in step 2, and `/srv/media` with your media folder:
 
-```text
-restrict,command="/usr/local/bin/freezarr-worker agent --root /srv/media" ssh-ed25519 AAAA… freezarr
+```bash
+sudo install -d -m 700 -o freezarr -g media /home/freezarr/.ssh
+printf '%s %s\n' 'restrict,command="/usr/local/bin/freezarr-worker agent --root /srv/media"' \
+  'ssh-ed25519 AAAA… freezarr' | sudo tee /home/freezarr/.ssh/authorized_keys > /dev/null
+sudo chown freezarr:media /home/freezarr/.ssh/authorized_keys
+sudo chmod 600 /home/freezarr/.ssh/authorized_keys
 ```
 
 `--root` is the media folder as this machine sees it. Whatever a client asks for, the key only starts the agent: no shell, no other command and no forwarding. You can add `from="<address of the disk host>",` at the start of the line to accept the key from there only.
@@ -90,25 +96,40 @@ The files that the agent brings back get mode `664`, and the folders `2775`. `--
 
 ## 4. Library host: the web
 
-Make a folder that only you can read, and copy [`deploy/compose.example.yml`](../deploy/compose.example.yml) into it as `compose.yml`:
+The web lives in a folder of your choice that only you can read; here, `~/freezarr`. Copy [`deploy/compose.example.yml`](../deploy/compose.example.yml) into it as `compose.yml`. Every `docker compose` command is run from that folder:
 
 ```bash
-mkdir -m 700 freezarr && cd freezarr
-cp /path/to/deploy/compose.example.yml compose.yml
+mkdir -m 700 ~/freezarr
+cp deploy/compose.example.yml ~/freezarr/compose.yml
+cd ~/freezarr
 ```
 
 The web publishes no port. It shares a Docker network with the reverse proxy and with the apps: `DOCKER_NETWORK` names it (create one with `docker network create proxy` if you have none, and connect the proxy and the apps to it).
 
 ### The password
 
+Choose the password you will sign in to the web with. Only its hash is kept. In bash, at a terminal:
+
 ```bash
 read -rs -p 'Password: ' PASSWORD; echo
 printf '%s' "$PASSWORD" | docker run --rm -i --network none freezarr-web:0.1.0 bun src/hash-password.ts > password_hash
 unset PASSWORD
+```
+
+Without a terminal, or in another shell, write the password to a file and give it as the input instead; then delete the file:
+
+```bash
+docker run --rm -i --network none freezarr-web:0.1.0 bun src/hash-password.ts < password.txt > password_hash
+rm password.txt
+```
+
+Either way, then:
+
+```bash
 chmod 644 password_hash    # the user of the container reads it; the folder stays closed to others
 ```
 
-`password_hash` has one line that starts with `$argon2id$`. It goes in its own file because a `.env` file would interpret its `$`.
+`password_hash` has one line that starts with `$argon2id$`. It goes in its own file because a `.env` file would interpret its `$`. The command also prints advice about `PASSWORD_HASH` and `PASSWORD_HASH_FILE`: `compose.yml` already does that, so there is nothing else to do.
 
 ### `.env`
 
@@ -172,12 +193,21 @@ Mount it at a fixed path, for example with `/etc/fstab`, and make the folder wri
 sudo chown "$USER": /mnt/archive
 ```
 
-### Accept the key of the library host
+### Record the key of the library host
 
-Once, to record the host key. Check the fingerprint it shows; the agent starts and ends at once. If SSH listens on another port than 22, add `-p <port>` here too:
+The worker only talks to a host whose key it already knows. **On the library host**, show the fingerprint of its key:
 
 ```bash
-ssh -F /dev/null -i ~/.ssh/id_freezarr -o IdentitiesOnly=yes freezarr@library-host < /dev/null
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+On the disk host, ask for the key, compare the fingerprint with that one, and only if they are the same, keep it. `-p` is the port of SSH:
+
+```bash
+ssh-keyscan -t ed25519 -p 22 library-host > library-host.key
+ssh-keygen -lf library-host.key          # the same fingerprint as on the library host
+cat library-host.key >> ~/.ssh/known_hosts
+rm library-host.key
 ```
 
 ### Configuration and token
@@ -209,6 +239,21 @@ freezarr-worker check
 
 `check` prints five lines, all with `ok`: `config`, `disk`, `agent`, `movies` and `tv`. It changes nothing.
 
+`check` shows the free space and does not compare it with `min_free_gib`, so it says `ok` with less free than that. A copy needs the size of what is archived **plus** `min_free_gib` of `[archive]` (20 GiB in the example), and coming back needs the same in the library with `min_free_gib` of `[library_limits]`: without it, the job waits with "There is not enough free space". Lower them for a small disk.
+
+### A certificate of a CA of your own
+
+Skip this if the certificate of the web is from a public CA. The worker checks it against the roots of the system (package `ca-certificates`). If your proxy uses a CA of your own, either install that CA on the disk host, or do this with the file of its root certificate, here `ca.crt` (with `tls internal` of Caddy, `/data/caddy/pki/authorities/local/root.crt` in its container):
+
+```bash
+cp ca.crt ~/.config/freezarr/ca.crt
+mkdir -p ~/.config/systemd/user/freezarr-worker.service.d
+printf '[Service]\nEnvironment=SSL_CERT_FILE=%%h/.config/freezarr/ca.crt\n' \
+  > ~/.config/systemd/user/freezarr-worker.service.d/ca.conf
+```
+
+`freezarr-worker check` does not ask the web, so it needs no certificate and does not try it.
+
 ### The service
 
 ```bash
@@ -221,17 +266,6 @@ journalctl --user -u freezarr-worker -f
 ```
 
 The header of the web should now say that the worker was seen a few seconds ago.
-
-### A certificate of a CA of your own
-
-The worker checks the certificate of the web against the roots of the system (package `ca-certificates`). If your proxy uses a CA of your own, install that CA on the disk host, or name a file with it in the unit (`systemctl --user edit freezarr-worker`):
-
-```ini
-[Service]
-Environment=SSL_CERT_FILE=/home/user/.config/freezarr/ca.crt
-```
-
-For `freezarr-worker check` and the other commands, the web is not asked: they need no certificate.
 
 ### Suspension
 
