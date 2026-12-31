@@ -19,10 +19,10 @@ pub struct Config {
     pub library_limits: LibraryLimits,
     /// Only the daemon needs it, like the two sections below.
     pub web: Option<Web>,
-    #[allow(dead_code, reason = "for the daemon")]
-    pub busy: Option<Busy>,
-    #[allow(dead_code, reason = "for the daemon")]
-    pub power: Option<Power>,
+    #[serde(default)]
+    pub busy: Busy,
+    #[serde(default)]
+    pub power: Power,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,30 +66,42 @@ impl Default for LibraryLimits {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Web {
-    #[allow(dead_code, reason = "for the daemon")]
     pub url: String,
     pub token_file: PathBuf,
     #[serde(default = "ten")]
-    #[allow(dead_code, reason = "for the daemon")]
     pub poll_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
+/// What makes the daemon wait.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Busy {
+    /// systemd units of the user: busy while one of them runs.
     #[serde(default)]
-    #[allow(dead_code, reason = "for the daemon")]
     pub user_units: Vec<String>,
+    /// Lists of arguments: busy when one ends with a status other than 0.
     #[serde(default)]
-    #[allow(dead_code, reason = "for the daemon")]
     pub idle_commands: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Power {
-    #[allow(dead_code, reason = "for the daemon")]
+    /// Keeps the machine from sleeping while a task runs.
+    #[serde(default = "yes")]
     pub inhibit_sleep: bool,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            inhibit_sleep: yes(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn ten() -> u64 {
@@ -121,6 +133,10 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
     ensure!(
         config.archive.root.is_absolute(),
         "archive.root must be an absolute path"
+    );
+    ensure!(
+        config.busy.idle_commands.iter().all(|c| !c.is_empty()),
+        "busy.idle_commands has an empty command"
     );
     if let Some(web) = &config.web {
         check_token_file(&web.token_file)?;
@@ -174,7 +190,9 @@ mod tests {
         assert_eq!(config.library.command[0], "ssh");
         assert_eq!(config.archive.min_free_gib, 20);
         assert_eq!(config.library_limits.min_free_gib, 10);
-        assert!(config.web.is_some() && config.busy.is_some() && config.power.is_some());
+        assert_eq!(config.web.map(|web| web.poll_seconds), Some(10));
+        assert!(config.busy.user_units.is_empty() && config.busy.idle_commands.is_empty());
+        assert!(config.power.inhibit_sleep);
     }
 
     #[test]
@@ -185,6 +203,9 @@ mod tests {
         assert_eq!(config.archive.min_free_gib, 20);
         assert_eq!(config.library_limits.min_free_gib, 10);
         assert!(config.web.is_none());
+        assert!(config.busy.user_units.is_empty() && config.power.inhibit_sleep);
+        let off = load_text(&format!("{SHORTEST}\n[power]\ninhibit_sleep = false")).unwrap();
+        assert!(!off.power.inhibit_sleep);
     }
 
     #[test]
@@ -195,6 +216,7 @@ mod tests {
             format!("{SHORTEST}\n[unknown]"),
             SHORTEST.replace("[\"agent\"]", "[]"),
             SHORTEST.replace("/mnt/archive", "mnt/archive"),
+            format!("{SHORTEST}\n[busy]\nidle_commands = [[]]"),
         ];
         for text in wrong {
             assert!(load_text(&text).is_err(), "{text}");

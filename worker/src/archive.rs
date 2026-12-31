@@ -77,26 +77,22 @@ impl Disk {
             let message = format!("{}: {why}", self.path.display());
             Failure::new(ErrorCode::DiskMissing, message)
         };
-        if self.id.is_empty() {
-            let why = "archive.disk_id is not set: init-disk prints it";
-            return Err(missing(why.to_owned()));
-        }
         // What is at the path now: an unmounted disk can still be reached through the folder
         // that is held open.
         let now = Root::new(&self.path).map_err(|e| missing(e.to_string()))?;
         if !self.root.is_same(&now)? {
             return Err(missing("what is there is not what was there".to_owned()));
         }
-        let id = read_mark(&self.root).map_err(missing)?;
-        if id != self.id {
-            let why = format!("the disk there is {id}, not {}", self.id);
-            return Err(missing(why));
-        }
-        Ok(())
+        require_mark(&self.root, &self.id).map_err(missing)
     }
 
     pub fn free_bytes(&self) -> Result<u64, Failure> {
         Ok(self.root.free_bytes(".")?)
+    }
+
+    /// Free and total bytes.
+    pub fn space(&self) -> Result<(u64, u64), Failure> {
+        Ok(self.root.space(".")?)
     }
 
     pub fn mkdir(&self, dir: &str) -> Result<(), Failure> {
@@ -334,6 +330,30 @@ fn read_mark(root: &Root) -> Result<String, String> {
     let mark: Mark =
         serde_json::from_slice(&text).map_err(|e| format!("the mark is not understood: {e}"))?;
     Ok(mark.id)
+}
+
+/// Whether the folder has the mark of the configured disk.
+fn require_mark(root: &Root, id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("archive.disk_id is not set: init-disk prints it".to_owned());
+    }
+    let found = read_mark(root)?;
+    if found != id {
+        return Err(format!("the disk there is {found}, not {id}"));
+    }
+    Ok(())
+}
+
+/// [`Disk::space`] of the configured disk without taking it, for who only looks while another
+/// process has it.
+pub fn look(path: &Path, id: &str) -> Result<(u64, u64), Failure> {
+    let missing = |why: String| {
+        let message = format!("{}: {why}", path.display());
+        Failure::new(ErrorCode::DiskMissing, message)
+    };
+    let root = Root::new(path).map_err(|e| missing(e.to_string()))?;
+    require_mark(&root, id).map_err(missing)?;
+    Ok(root.space(".")?)
 }
 
 /// The folder at `path`, with the lock that keeps two executions apart.

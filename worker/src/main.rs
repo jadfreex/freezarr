@@ -2,13 +2,15 @@ mod agent;
 mod archive;
 mod commands;
 mod config;
+mod daemon;
 mod engine;
 mod fsroot;
 mod hash;
+mod host;
 mod library;
-// Some of the web's messages are not used until the daemon exists. The tests use them.
-#[cfg_attr(not(test), expect(dead_code))]
 mod protocol;
+mod watch;
+mod web;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,6 +35,8 @@ struct Cli {
 enum Command {
     /// Serve one folder to the executor over the standard input and output.
     Agent(agent::Args),
+    /// Ask the web for work and do it, until stopped.
+    Daemon,
     /// Try the archive disk and, if it will do, mark it and print its id.
     InitDisk,
     /// Check the configuration, the disk, the connection, the versions and the space.
@@ -76,6 +80,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cli.command {
         Command::Agent(args) => agent::run(args),
+        Command::Daemon => daemon::run(&path()?),
         Command::InitDisk => commands::init_disk(&path()?),
         Command::Check => commands::check(&path()?),
         Command::Inspect(Unit { unit }) => commands::inspect(&path()?, unit),
