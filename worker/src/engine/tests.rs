@@ -1205,6 +1205,12 @@ fn rechecking_compares_the_originals_and_the_copies() {
     assert_fails(recheck(false), ErrorCode::Changed);
     fs::remove_file(world.library("movies/Film (2001)/late.srt")).unwrap();
 
+    // Neither is one under another name, although there are as many as were copied.
+    let renamed = world.library("movies/Film (2001)/renamed.srt");
+    fs::rename(world.library(SUBTITLE), &renamed).unwrap();
+    assert_fails(recheck(false), ErrorCode::Changed);
+    fs::rename(&renamed, world.library(SUBTITLE)).unwrap();
+
     // A bad block on the disk: only reading it again shows it.
     rewrite(&world.disk(SUBTITLE), "a subtitlE", true);
     recheck(false).unwrap();
@@ -1235,9 +1241,10 @@ fn a_started_deletion_is_rechecked_with_what_is_left() {
         world.run(|_| {}, |engine| engine.recheck_source(units, rehash, true))
     };
 
-    // The video is gone, as after the app deleted it, and something else arrived: neither one
-    // stops it, and nothing is deleted.
+    // The video is gone, as after the app deleted it, and then something else arrives: neither
+    // one stops it, and nothing is deleted.
     fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+    recheck(false).unwrap();
     world.put("movies/Film (2001)/late.srt", "late");
     let before = tree(&world.library(""));
     recheck(false).unwrap();

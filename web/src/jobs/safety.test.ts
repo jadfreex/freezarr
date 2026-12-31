@@ -124,6 +124,176 @@ describe("a copy that was verified long ago is read again", () => {
   });
 });
 
+describe("a deletion that goes on after it stopped looks again first", () => {
+  const MINUTE = 60_000;
+  const DAYS = 2 * 24 * 60 * MINUTE;
+  const FIRST = `${SEASON}/S01E01.mkv`;
+  const SECOND = `${SEASON}/S01E02.mkv`;
+
+  const rot = (file: string) =>
+    home.world.disk.get(SEASON)!.files.set(file, "rotten");
+  const rechecks = () =>
+    home.worker.tasks.flatMap((t) =>
+      t.kind === "recheck_source" ? [[t.release_started, t.rehash]] : [],
+    );
+  /** As many times as it was tried, and what was not to happen. */
+  function stopped(id: number, file: string) {
+    expect(home.job(id).error).toMatchObject({
+      code: "worker_failed",
+      data: { error: "changed", detail: expect.stringContaining(file) },
+    });
+    expect(home.codes(id)).not.toContain("invalidated");
+    expect(home.job(id).confirmedHash).not.toBeNull();
+    expect(given("clean_source")).toEqual([]);
+  }
+
+  /** Season 1 confirmed, and `during` what happens while Sonarr takes only its first episode. */
+  async function halfDeleted(during: () => void = () => {}) {
+    const series = home.world.addSeries();
+    const id = await home.archiveSeasons(series.id, 1);
+    home.world.deleting = () => {
+      home.world.deletes = false;
+      home.world.library.delete(FIRST);
+      series.files = series.files.filter((f) => f.path !== FIRST);
+      during();
+    };
+    await home.confirm(id);
+    await home.until(
+      id,
+      (job) => job.state === "failed" || job.waitReason === "app_unreachable",
+    );
+    expect(home.job(id).releaseStartedAt).not.toBeNull();
+    home.world.deletes = true;
+    home.world.deleting = () => {};
+    return { series, id };
+  }
+
+  const retry = (id: number) => home.ask(`/jobs/${id}/retry`);
+
+  test("a copy that was damaged meanwhile keeps what is left", async () => {
+    const { id } = await halfDeleted();
+    const before = deletions();
+    home.world.now += DAYS;
+    // Of the episode that is gone: the only one there is.
+    rot("S01E01.mkv");
+    for (const times of [1, 2]) {
+      await retry(id);
+      await home.until(id, "failed");
+      stopped(id, FIRST);
+      expect(rechecks().slice(1)).toEqual(Array(times).fill([true, true]));
+    }
+    expect(deletions()).toEqual(before);
+    expect(paths()).toContain(SECOND);
+  });
+
+  test("with the copy well, it ends, and reads it again only once", async () => {
+    const { id } = await halfDeleted();
+    home.world.now += DAYS;
+    await retry(id);
+    await home.until(id, "done");
+    expect(rechecks()).toEqual([
+      [false, false],
+      [true, true],
+    ]);
+  });
+
+  test.each([
+    ["at once", 0, [[false, false]]],
+    [
+      "eleven minutes later",
+      11 * MINUTE,
+      [
+        [false, false],
+        [true, false],
+      ],
+    ],
+  ])("a check is good for ten minutes: %s", async (_when, later, expected) => {
+    const { id } = await halfDeleted();
+    home.world.now += later;
+    await retry(id);
+    await home.until(id, "done");
+    expect(rechecks()).toEqual(expected);
+  });
+
+  test("an original that is not the same any more stops it", async () => {
+    const { id } = await halfDeleted();
+    const before = deletions();
+    home.world.now += 11 * MINUTE;
+    home.world.write(SECOND, "another release", 2_000_000_000);
+    await retry(id);
+    await home.until(id, "failed");
+    stopped(id, SECOND);
+    expect(deletions()).toEqual(before);
+  });
+
+  test("a torrent that took up what is left meanwhile keeps it", async () => {
+    const { series, id } = await halfDeleted();
+    const before = deletions();
+    home.world.now += 11 * MINUTE;
+    // Only a new listing shows the second link.
+    home.world.library.get(SECOND)!.nlink = 2;
+    home.world.history.push({
+      app: "sonarr",
+      id: series.id,
+      season: 1,
+      path: SECOND,
+      downloadId: HASH,
+      at: 1,
+    });
+    home.world.torrents.set(HASH.toLowerCase(), "uploading");
+    await retry(id);
+    await home.until(id, (job) => job.waitReason === "seeding");
+    expect(deletions()).toEqual(before);
+  });
+
+  test("the same after days of waiting for an app", async () => {
+    const { id } = await halfDeleted(() => {
+      home.world.fault = (app) => (app === "sonarr" ? 503 : undefined);
+    });
+    expect(home.job(id).state).toBe("releasing");
+    const before = deletions();
+    home.world.now += DAYS;
+    rot("S01E01.mkv");
+    home.world.fault = () => undefined;
+    await home.until(id, "failed");
+    stopped(id, FIRST);
+    expect(deletions()).toEqual(before);
+  });
+
+  /** Both episodes gone, and two days before `clean_source` can be asked for. */
+  async function uncleaned() {
+    const series = home.world.addSeries();
+    const id = await home.archiveSeasons(series.id, 1);
+    await home.confirm(id);
+    await home.until(id, "cleaning");
+    home.world.now += DAYS;
+    return id;
+  }
+
+  test("nothing is cleaned with a copy that was damaged meanwhile", async () => {
+    const id = await uncleaned();
+    const left = paths();
+    rot("S01E01.es.srt");
+    await home.until(id, "failed");
+    stopped(id, `${SEASON}/S01E01.es.srt`);
+    expect(rechecks().slice(1)).toEqual([[true, true]]);
+    expect(
+      home.db.query("SELECT 1 FROM tasks WHERE kind = 'clean_source'").all(),
+    ).toEqual([]);
+    expect(paths()).toEqual(left);
+  });
+
+  test("and it is cleaned with the copy read once, if it is well", async () => {
+    const id = await uncleaned();
+    await home.until(id, "done");
+    expect(rechecks()).toEqual([
+      [false, false],
+      [true, true],
+    ]);
+    expect(given("clean_source")).toHaveLength(1);
+  });
+});
+
 describe("a video is deleted only through its app", () => {
   test("if it stays there, nothing else is deleted", async () => {
     const { id } = await asked();

@@ -222,9 +222,10 @@ function applyOk(ctx: Context, row: TaskRow, job: Job, output: Output): void {
       if (job.state === "copying") copied(ctx, job, output);
       break;
     case "recheck_source":
-      // The job goes on once the links have been counted again.
+      // The job goes on once the cycle sees it. A copy that was read again, in whichever step
+      // asked for it, does not have to be read for another day.
       if (
-        job.state === "rechecking" &&
+        ["rechecking", "releasing", "cleaning"].includes(job.state) &&
         row.payload.kind === "recheck_source" &&
         row.payload.rehash
       ) {

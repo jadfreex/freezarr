@@ -18,6 +18,7 @@ import {
   finishArchive,
   need,
   reassess,
+  RECHECK_GOOD_MS,
   release,
 } from "./release";
 import { askDelete, findTitle, importStep, startRestore } from "./restore";
@@ -278,7 +279,8 @@ export class Runner {
         }
         return;
       case "rechecking":
-        this.recheckStep(job, files);
+        if (this.checked(job, files, 0))
+          move(db, job, "rechecked", clock.now());
         return;
       case "releasing": {
         // Nothing is deleted while the disk with the other copy is not known to be there.
@@ -287,10 +289,20 @@ export class Runner {
           block(this.ctx, job, reason, null);
           return;
         }
+        // One that goes on after it stopped looks again first, unless it just did.
+        const since = clock.now() - RECHECK_GOOD_MS;
+        if (job.releaseStartedAt !== null && !this.checked(job, files, since)) {
+          return;
+        }
         return release(this.ctx, job);
       }
       case "cleaning":
-        this.give(job, () => this.clean(job, files));
+        // `clean_source` compares the originals, but does not read the copy again.
+        this.give(job, () =>
+          this.unverified(job)
+            ? this.recheck(job, files)
+            : this.clean(job, files),
+        );
         return;
       case "checking_library":
         if (job.kind === "archive") return finishArchive(this.ctx, job);
@@ -304,22 +316,30 @@ export class Runner {
   }
 
   /**
-   * Before releasing: the originals and the copy are compared, and then the library is
-   * listed, as the check of seeding needs the links that there are now.
+   * Before anything is deleted: the originals and the copy are compared, and then the
+   * library is listed, as the check of seeding needs the links that there are now. Whether both were done, with
+   * the first one since `since`; if not, the one that is missing is asked for.
    */
-  private recheckStep(job: Job, files: JobFile[]): void {
-    const { db, clock } = this.ctx;
-    const done = tasksOf(db, job.id).filter((t) => t.result?.status === "ok");
-    const recheck = done.findLast((t) => t.payload.kind === "recheck_source");
+  private checked(job: Job, files: JobFile[], since: number): boolean {
+    const tasks = tasksOf(this.ctx.db, job.id);
+    const done = tasks.filter((t) => t.result?.status === "ok");
+    const recheck = done.findLast(
+      (t) => t.payload.kind === "recheck_source" && t.updatedAt >= since,
+    );
     if (recheck === undefined) {
       this.give(job, () => this.recheck(job, files));
-    } else if (
-      !done.some((t) => t.id > recheck.id && t.payload.kind === "inspect")
-    ) {
-      this.give(job, () => this.inspection(job));
-    } else {
-      move(db, job, "rechecked", clock.now());
+      return false;
     }
+    const listed = done.some(
+      (t) => t.id > recheck.id && t.payload.kind === "inspect",
+    );
+    if (!listed) this.give(job, () => this.inspection(job));
+    return listed;
+  }
+
+  /** Whether the copy was verified so long ago that it has to be read again. */
+  private unverified(job: Job): boolean {
+    return this.ctx.clock.now() - (job.verifiedAt ?? 0) > VERIFIED_GOOD_MS;
   }
 
   /** Before asking to delete a copy: the disk is read, then the library. */
@@ -374,8 +394,7 @@ export class Runner {
       unit,
       files: files.filter((f) => f.unit === unit).map(fileInfo),
     }));
-    const age = this.ctx.clock.now() - (job.verifiedAt ?? 0);
-    const rehash = age > VERIFIED_GOOD_MS;
+    const rehash = this.unverified(job);
     const release_started = job.releaseStartedAt !== null;
     const task = { kind: "recheck_source" as const, job_id: job.id, units };
     return { ...task, rehash, release_started };
@@ -398,8 +417,7 @@ export class Runner {
       invalidate(db, job, null, clock.now());
       return;
     }
-    const age = clock.now() - (job.verifiedAt ?? 0);
-    const rehash = job.kind === "discard" || age > VERIFIED_GOOD_MS;
+    const rehash = job.kind === "discard" || this.unverified(job);
     this.give(job, () => ({
       kind: "delete_archive",
       job_id: job.id,
