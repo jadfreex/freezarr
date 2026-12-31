@@ -69,6 +69,17 @@ impl Install {
         self.dir.path().join("worker.toml")
     }
 
+    /// The folder of the configuration, for what else a test needs.
+    pub fn folder(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Adds sections to the configuration.
+    pub fn append(&self, text: &str) {
+        let mut file = File::options().append(true).open(self.config()).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
     pub fn library(&self, rel: &str) -> PathBuf {
         self.library.join(rel)
     }
