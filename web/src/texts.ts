@@ -222,6 +222,9 @@ const en: Texts = {
     no_other_version: ({ files }, format) =>
       "The library does not have these videos as they were archived, nor another " +
       `version of them: ${format.list(files)}.`,
+    only_copy: ({ files }, format) =>
+      "The library does not have these files, and the copy may be the only one there is: " +
+      `${format.list(files)}. Nothing of the copy was deleted: bring back what is missing first.`,
     copy_missing: ({ unit }) => `The disk has no copy of ${unit}.`,
     copy_unreadable: ({ unit }) => `The manifest of ${unit} cannot be read.`,
 
@@ -410,6 +413,9 @@ const es: Texts = {
     no_other_version: ({ files }, format) =>
       "La biblioteca no tiene estos videos como se archivaron, ni otra versión de " +
       `ellos: ${format.list(files)}.`,
+    only_copy: ({ files }, format) =>
+      "La biblioteca no tiene estos archivos y la copia puede ser la única que queda: " +
+      `${format.list(files)}. No se borró nada de la copia: devuelve primero lo que falta.`,
     copy_missing: ({ unit }) => `El disco no tiene ninguna copia de ${unit}.`,
     copy_unreadable: ({ unit }) => `El manifiesto de ${unit} no se puede leer.`,
 

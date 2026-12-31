@@ -76,6 +76,8 @@ export interface Codes {
   not_recognized: { files: string[] };
   videos_changed: { files: string[] };
   no_other_version: { files: string[] };
+  /** The library lacks them, and the deletion of the original had started. */
+  only_copy: { files: string[] };
   copy_missing: { unit: string };
   copy_unreadable: { unit: string; detail: string | null };
 

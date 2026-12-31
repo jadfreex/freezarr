@@ -308,6 +308,7 @@ test("every code has its words in both languages", () => {
     not_recognized: { files: ["movies/A/a.mkv"] },
     videos_changed: { files: ["movies/A/a.mkv"] },
     no_other_version: { files: ["movies/A/a.mkv"] },
+    only_copy: { files: ["movies/A/a.srt"] },
     copy_missing: { unit: "movies/A" },
     copy_unreadable: { unit: "movies/A", detail: null },
     asked: {},

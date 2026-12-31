@@ -694,10 +694,14 @@ export class FakeWorker {
   ): void {
     const { world } = this;
     for (const { unit, tracked, files, replaced } of units) {
-      const manifest = world.disk.get(unit)?.manifest;
-      if (manifest === undefined) continue;
+      const copy = world.disk.get(unit);
+      if (copy === undefined) continue;
+      const { manifest } = copy;
       const there = (path: string) => world.library.get(`${unit}/${path}`);
-      const lacks = manifest.files.some((r) => there(r.path) === undefined);
+      // One that a cut deletion already took from the disk is not there to be lost.
+      const lacks = manifest.files.some(
+        (r) => there(r.path) === undefined && copy.files.has(r.path),
+      );
       if (manifest.status === "verified" && manifest.release_started && lacks) {
         throw new Refused("changed", "the library lacks a file of the copy");
       }

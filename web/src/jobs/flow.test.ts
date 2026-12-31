@@ -35,6 +35,8 @@ const libraryOf = (folder: string) =>
     mtime: file.mtime_ns,
   }));
 const confirmation = (id: number) => confirmationOf(home.db, id)!;
+const deletionsAsked = () =>
+  home.worker.tasks.filter((t) => t.kind === "delete_archive");
 
 /** An archive of the movie that was given up once the copy was made. */
 async function givenUp(movieId: number) {
@@ -505,6 +507,8 @@ describe("bringing back", () => {
       data: { files: [VIDEO] },
     });
     expect(home.world.disk.has(MOVIE)).toBe(true);
+    // Of a released copy there is nothing to bring back first: what is gone does not keep it.
+    expect((await home.post(`/jobs/${id}/bring-back`)).status).toBe(409);
     await home.ask(`/jobs/${id}/retry`);
     await home.finish(id);
     expect(home.world.under(MOVIE)).toHaveLength(2);
@@ -596,13 +600,45 @@ describe("discarding", () => {
     await readDisk();
     const discard = await home.ofUnits("discard", MOVIE);
     await home.until(discard, "failed");
-    expect(home.job(discard).error?.code).toBe("videos_changed");
+    expect(home.job(discard).error).toEqual({
+      code: "only_copy",
+      data: { files: [VIDEO] },
+    });
 
     const restore = await home.ask(`/jobs/${discard}/bring-back`);
     expect(home.job(discard).state).toBe("cancelled");
     expect(home.job(restore).kind).toBe("restore");
     await home.finish(restore);
     expect(home.world.under(MOVIE)).toHaveLength(2);
+    expect(home.world.disk.size).toBe(0);
+  });
+
+  test("is refused over another video under that name, once its deletion started", async () => {
+    const movie = home.world.addMovie();
+    await givenUp(movie.id);
+    home.world.disk.get(MOVIE)!.manifest.release_started = true;
+    home.world.write(VIDEO, "another release", 20_000);
+    await readDisk();
+    const id = await home.ofUnits("discard", MOVIE);
+    await home.until(id, "failed");
+    expect(home.job(id).error?.code).toBe("videos_changed");
+    expect(home.world.disk.size).toBe(1);
+  });
+
+  test("leaves to the worker what may go once a deletion of the copy was asked for", async () => {
+    const movie = home.world.addMovie();
+    await givenUp(movie.id);
+    home.world.disk.get(MOVIE)!.manifest.release_started = true;
+    await readDisk();
+    const id = await home.ofUnits("discard", MOVIE);
+    home.worker.fails.set("delete_archive", { code: "io", retryable: false });
+    await home.confirm(id);
+    await home.until(id, "failed");
+    // The deletion was cut after taking the subtitle, which the library then loses too.
+    home.world.disk.get(MOVIE)!.files.delete("Invented Movie (2003).es.srt");
+    home.world.library.delete(WORDS);
+    await home.ask(`/jobs/${id}/retry`);
+    await home.finish(id);
     expect(home.world.disk.size).toBe(0);
   });
 
@@ -668,21 +704,87 @@ test("a missing subtitle of a copy whose deletion started is brought back first"
   home.world.library.delete(WORDS);
   await readDisk();
   const discard = await home.ofUnits("discard", MOVIE);
-  await home.until(discard, "awaiting_confirmation");
-  expect(confirmation(discard).missing).toEqual([WORDS]);
-  await home.ask(`/jobs/${discard}/confirm`, [
-    ["selection_hash", confirmation(discard).selectionHash],
-  ]);
-  // The worker refuses: the disk may hold the only one.
+  // The disk may hold the only one. Nothing is asked, and it is told once.
   await home.until(discard, "failed");
-  expect(home.job(discard).error).toMatchObject({
+  for (let i = 0; i < 20; i++) await home.tick();
+  expect(home.job(discard).error).toEqual({
+    code: "only_copy",
+    data: { files: [WORDS] },
+  });
+  expect(home.codes(discard)).not.toContain("asked");
+  expect(notices(discard)).toEqual([{ kind: "failed", attempt: 1 }]);
+  expect(home.world.disk.has(MOVIE)).toBe(true);
+
+  await home.finish(await home.ask(`/jobs/${discard}/bring-back`));
+  expect(home.world.under(MOVIE)).toHaveLength(2);
+  expect(home.world.disk.size).toBe(0);
+});
+
+test("a restore that finds a subtitle gone again says so, and can bring it back", async () => {
+  const movie = home.world.addMovie();
+  await givenUp(movie.id);
+  home.world.disk.get(MOVIE)!.manifest.release_started = true;
+  await readDisk();
+  const restore = await home.ofUnits("restore", MOVIE);
+  await home.until(restore, "checking_library");
+  home.world.library.delete(WORDS);
+
+  // Trying again only looks again: nothing is copied.
+  for (const attempt of [1, 2]) {
+    await home.until(restore, "failed");
+    expect(home.job(restore).error).toEqual({
+      code: "only_copy",
+      data: { files: [WORDS] },
+    });
+    expect(home.job(restore).attempt).toBe(attempt);
+    if (attempt === 1) await home.ask(`/jobs/${restore}/retry`);
+  }
+  expect(home.codes(restore)).not.toContain("asked");
+  expect(home.world.disk.has(MOVIE)).toBe(true);
+
+  const again = await home.ask(`/jobs/${restore}/bring-back`);
+  expect(home.job(restore).state).toBe("cancelled");
+  await home.until(again, "awaiting_confirmation");
+  // The subtitle is back, and nothing of the copy was to be deleted before this is confirmed.
+  expect(home.world.under(MOVIE)).toHaveLength(2);
+  expect(deletionsAsked()).toEqual([]);
+  await home.finish(again);
+  expect(home.world.disk.size).toBe(0);
+});
+
+test("a subtitle that goes away once the restore was confirmed can be brought back too", async () => {
+  const movie = home.world.addMovie();
+  await givenUp(movie.id);
+  home.world.disk.get(MOVIE)!.manifest.release_started = true;
+  await readDisk();
+  const restore = await home.ofUnits("restore", MOVIE);
+  await home.confirm(restore);
+  home.world.library.delete(WORDS);
+  // It changed after the confirmation, so it is asked again, and the worker refuses both.
+  await home.until(restore, "awaiting_confirmation");
+  expect(confirmation(restore).missing).toEqual([WORDS]);
+  await home.confirm(restore);
+  await home.until(restore, "failed");
+  expect(home.job(restore).error).toMatchObject({
     code: "worker_failed",
     data: { error: "changed" },
   });
   expect(home.world.disk.has(MOVIE)).toBe(true);
 
-  await home.finish(await home.ask(`/jobs/${discard}/bring-back`));
+  await home.finish(await home.ask(`/jobs/${restore}/bring-back`));
   expect(home.world.under(MOVIE)).toHaveLength(2);
+  expect(home.world.disk.size).toBe(0);
+});
+
+test("a subtitle that is gone does not keep a released copy that came back", async () => {
+  const movie = home.world.addMovie();
+  await home.finish(await home.archiveMovie(movie.id));
+  const restore = await home.ofUnits("restore", MOVIE);
+  await home.until(restore, "checking_library");
+  home.world.library.delete(WORDS);
+  await home.until(restore, "awaiting_confirmation");
+  expect(confirmation(restore).missing).toEqual([WORDS]);
+  await home.finish(restore);
   expect(home.world.disk.size).toBe(0);
 });
 
