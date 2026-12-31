@@ -192,6 +192,13 @@ export function setFiles(db: Database, job: number, files: JobFile[]): void {
   })();
 }
 
+/** A copy verified longer ago than this is read again before anything is deleted. */
+const VERIFIED_GOOD_MS = 24 * 3600_000;
+
+/** Whether the copy of the job has to be read again. */
+export const unverified = (job: Job, now: number): boolean =>
+  now - (job.verifiedAt ?? 0) > VERIFIED_GOOD_MS;
+
 const TASK_COLUMNS = `
   id, job_id AS jobId, state, payload, result, created_at AS createdAt, updated_at AS updatedAt`;
 

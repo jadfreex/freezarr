@@ -124,6 +124,109 @@ describe("a copy that was verified long ago is read again", () => {
   });
 });
 
+describe("the day is counted when a task is handed out, not when it is made", () => {
+  const HOUR = 3600_000;
+  type Kind = "recheck_source" | "clean_source" | "delete_archive";
+
+  /** A job with a task of that kind made, and handed out already or not yet. */
+  async function made(kind: Kind, handed: boolean) {
+    let id: number;
+    if (kind === "delete_archive") {
+      ({ id } = await broughtBack());
+      await home.confirm(id);
+    } else {
+      ({ id } = await asked());
+      await confirm(id, confirmation(id).selectionHash);
+      if (kind === "clean_source") await home.until(id, "cleaning");
+    }
+    await home.runner.cycle();
+    if (handed) await home.worker.poll();
+    const { task } = home.db
+      .query("SELECT id AS task FROM tasks WHERE kind = ? AND state != 'done'")
+      .get(kind) as { task: number };
+    return { id, task };
+  }
+
+  const when = [
+    ["not handed out yet", false],
+    ["handed out once", true],
+  ] as const;
+
+  describe.each(when)("a task %s", (_when, handed) => {
+    test.each([
+      ["recheck_source", "within the day", 23 * HOUR, false],
+      ["recheck_source", "two days later", 48 * HOUR, true],
+      ["delete_archive", "within the day", 23 * HOUR, false],
+      ["delete_archive", "two days later", 48 * HOUR, true],
+    ] as const)("%s, %s", async (kind, _later, later, rehash) => {
+      const { id, task } = await made(kind, handed);
+      home.world.now += later;
+      const out = await home.worker.poll();
+      expect(out).toMatchObject({ id: task, kind, rehash });
+      await home.worker.answer(out!);
+      await home.until(id, "done");
+      // Read once is enough, also for what comes after.
+      expect(given(kind)).toHaveLength(1);
+      if (kind === "recheck_source") {
+        expect(given("recheck_source")).toMatchObject([{ rehash }]);
+      }
+    });
+
+    test("clean_source, within the day", async () => {
+      const { task } = await made("clean_source", handed);
+      home.world.now += 23 * HOUR;
+      expect(await home.worker.poll()).toMatchObject({
+        id: task,
+        kind: "clean_source",
+      });
+    });
+
+    test("clean_source, two days later with a damaged copy", async () => {
+      const { id } = await made("clean_source", handed);
+      const left = paths();
+      home.world.now += 48 * HOUR;
+      home.world.disk
+        .get(MOVIE)!
+        .files.set("Invented Movie (2003).es.srt", "rotten");
+      expect(await home.worker.poll()).toBeNull();
+      await home.until(id, "failed");
+      expect(home.job(id).error).toMatchObject({
+        code: "worker_failed",
+        data: { error: "changed" },
+      });
+      expect(given("clean_source")).toEqual([]);
+      expect(paths()).toEqual(left);
+    });
+
+    test("clean_source, two days later with the copy well", async () => {
+      const { id, task } = await made("clean_source", handed);
+      home.world.now += 48 * HOUR;
+      expect(await home.worker.poll()).toBeNull();
+      await home.until(id, "done");
+      expect(given("recheck_source").at(-1)).toMatchObject({
+        rehash: true,
+        release_started: true,
+      });
+      expect(given("clean_source")).toHaveLength(1);
+      expect(given("clean_source")[0]!.id).not.toBe(task);
+    });
+  });
+
+  test("removing the temporaries of a cancelled archive is left as it was", async () => {
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    await home.until(id, "copying");
+    await home.runner.cycle();
+    await home.worker.poll();
+    await home.ask(`/jobs/${id}/cancel`);
+    home.world.now += 48 * HOUR;
+    expect(await home.worker.poll()).toMatchObject({
+      kind: "delete_archive",
+      rehash: false,
+    });
+  });
+});
+
 describe("a deletion that goes on after it stopped looks again first", () => {
   const MINUTE = 60_000;
   const DAYS = 2 * 24 * 60 * MINUTE;

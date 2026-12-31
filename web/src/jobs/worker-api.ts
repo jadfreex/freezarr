@@ -38,6 +38,7 @@ import {
   taskById,
   type TaskRow,
   unitsOf,
+  unverified,
   waitFor,
 } from "./store";
 
@@ -352,6 +353,39 @@ function seen(
   );
 }
 
+/**
+ * The next task, marked as taken: the same one until it has a result. The day after which a copy is
+ * read again is counted now, not when the task was made, as the worker may have been off since then. A recheck or a
+ * deletion of a copy that got old reads it again too. A `clean_source` has no way to ask for
+ * that: it is closed, and the cycle has the copy read before making another.
+ */
+function handOut({ db, clock }: Context): PollResponse["task"] {
+  return db.transaction(() => {
+    const [row] = openTasks(db);
+    if (row === undefined) return null;
+    let { payload } = row;
+    const job = row.jobId === null ? null : (jobById(db, row.jobId) as Job);
+    if (job !== null && unverified(job, clock.now())) {
+      if (payload.kind === "clean_source") {
+        finishTask(db, row.id, null, clock.now());
+        return null;
+      }
+      // Removing the temporaries of a cancelled archive deletes no copy.
+      if (
+        payload.kind === "recheck_source" ||
+        (payload.kind === "delete_archive" && job.state === "deleting_archive")
+      ) {
+        payload = { ...payload, rehash: true };
+      }
+    }
+    // Saved as it goes out: its result is taken for what was asked.
+    db.query(
+      "UPDATE tasks SET state = 'leased', payload = ?, updated_at = ? WHERE id = ?",
+    ).run(JSON.stringify(payload), clock.now(), row.id);
+    return { id: row.id, ...payload };
+  })();
+}
+
 export async function poll(ctx: Context, request: Request): Promise<Response> {
   const none: PollResponse = { protocol: PROTOCOL, task: null };
   let message: ReturnType<typeof parsePollRequest> | null;
@@ -367,14 +401,7 @@ export async function poll(ctx: Context, request: Request): Promise<Response> {
   const { version, disk, busy } = message;
   seen(ctx, PROTOCOL, version, disk, busy);
   if (busy !== null) return json(none);
-  const { db, clock } = ctx;
-  // The same one until it has a result.
-  const [row] = openTasks(db);
-  if (row === undefined) return json(none);
-  db.query(
-    "UPDATE tasks SET state = 'leased', updated_at = ? WHERE id = ?",
-  ).run(clock.now(), row.id);
-  const task = { id: row.id, ...row.payload };
+  const task = handOut(ctx);
   return json({ protocol: PROTOCOL, task } satisfies PollResponse);
 }
 

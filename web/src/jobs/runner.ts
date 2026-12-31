@@ -42,6 +42,7 @@ import {
   setFiles,
   tasksOf,
   unitsOf,
+  unverified,
   waitFor,
 } from "./store";
 
@@ -50,8 +51,6 @@ const AGAIN_MS = 60_000;
 const SEEDING_AGAIN_MS = 10 * 60_000;
 /** The worker is off when it says nothing for this long. */
 const SILENT_MS = 60_000;
-/** A copy verified longer ago than this is read again before anything is deleted. */
-const VERIFIED_GOOD_MS = 24 * 3600_000;
 
 const WORKER_WAITS = ["worker_offline", "disk_missing", "busy"];
 
@@ -299,7 +298,7 @@ export class Runner {
       case "cleaning":
         // `clean_source` compares the originals, but does not read the copy again.
         this.give(job, () =>
-          this.unverified(job)
+          unverified(job, clock.now())
             ? this.recheck(job, files)
             : this.clean(job, files),
         );
@@ -335,11 +334,6 @@ export class Runner {
     );
     if (!listed) this.give(job, () => this.inspection(job));
     return listed;
-  }
-
-  /** Whether the copy was verified so long ago that it has to be read again. */
-  private unverified(job: Job): boolean {
-    return this.ctx.clock.now() - (job.verifiedAt ?? 0) > VERIFIED_GOOD_MS;
   }
 
   /** Before asking to delete a copy: the disk is read, then the library. */
@@ -394,7 +388,7 @@ export class Runner {
       unit,
       files: files.filter((f) => f.unit === unit).map(fileInfo),
     }));
-    const rehash = this.unverified(job);
+    const rehash = unverified(job, this.ctx.clock.now());
     const release_started = job.releaseStartedAt !== null;
     const task = { kind: "recheck_source" as const, job_id: job.id, units };
     return { ...task, rehash, release_started };
@@ -417,7 +411,7 @@ export class Runner {
       invalidate(db, job, null, clock.now());
       return;
     }
-    const rehash = job.kind === "discard" || this.unverified(job);
+    const rehash = job.kind === "discard" || unverified(job, clock.now());
     this.give(job, () => ({
       kind: "delete_archive",
       job_id: job.id,
