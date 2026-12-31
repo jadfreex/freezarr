@@ -9,7 +9,7 @@ freezarr has two parts, usually on two machines:
 
 The agent and the worker are the same binary, `freezarr-worker`. The agent is not a service and opens no port.
 
-In the examples, the library host is `library-host`, the media folder is `/srv/media`, the disk is mounted at `/mnt/archive` and the web is `https://freezarr.example.com`. Use your own values.
+In the examples, the library host is `library-host`, the media folder is `/srv/media`, the disk is mounted at `/mnt/archive` and the web is `https://freezarr.example.com`. Use your own values. Where there is no `sudo`, run those commands as root without that word.
 
 **An archive is not a backup.** Once the original is deleted, the copy on the disk is the only one.
 
@@ -73,9 +73,15 @@ The key has no passphrase because a service uses it. What it can do is limited o
 The agent writes and deletes in the media folder, so its user needs to write there **with the same group as the apps**. With a group `media` that owns the folder:
 
 ```bash
-sudo useradd --create-home --gid media --shell /bin/sh freezarr
-sudo usermod -p '*' freezarr        # no password; a locked account may be refused even with a key
+sudo useradd --create-home --gid media --shell /bin/sh -p '*' freezarr   # -p '*': no password, but not locked
 ls -ld /srv/media /srv/media/movies /srv/media/tv   # group media, writable by the group (drwxrwsr-x)
+```
+
+Without `useradd` (BusyBox, as in Alpine), the first line is these two, as root. An account left locked may be refused even with a key:
+
+```bash
+adduser -D -s /bin/sh -G media freezarr
+echo 'freezarr:*' | chpasswd -e
 ```
 
 If the folders are not writable by the group, fix that before going on: the agent cannot delete or bring back what it cannot write.
@@ -150,7 +156,7 @@ RADARR_API_KEY=<Radarr: Settings, General, API Key>
 TZ=Europe/Madrid
 ```
 
-Each `<…>` is a value to write yourself; `.env` does not run commands.
+Each `<…>` is a value to write yourself; `.env` does not run commands. Run `openssl` on any machine that has it.
 
 | Variable | |
 |---|---|
@@ -200,7 +206,7 @@ If it prints nothing, no disk is mounted there (if the archive is a folder insid
 Then make the folder writable by the user of the worker:
 
 ```bash
-sudo chown "$USER": /mnt/archive
+sudo chown "$(id -un)": /mnt/archive
 ```
 
 ### Record the key of the library host
@@ -223,7 +229,7 @@ ssh-keygen -lf library-host.key
 **Stop and compare** the fingerprint with the one of the library host. Only if it is the same:
 
 ```bash
-cat library-host.key >> ~/.ssh/known_hosts
+grep -v '^#' library-host.key >> ~/.ssh/known_hosts
 rm library-host.key
 ```
 
@@ -288,7 +294,7 @@ cp deploy/freezarr-worker.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now freezarr-worker
 loginctl enable-linger              # so that it runs with nobody logged in
-journalctl --user -u freezarr-worker -f
+journalctl --user -u freezarr-worker -n 20   # its last lines; -f follows them
 ```
 
 The header of the web should now say that the worker was seen a few seconds ago.
