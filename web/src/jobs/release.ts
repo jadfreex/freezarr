@@ -5,6 +5,7 @@ import type { Database } from "bun:sqlite";
 
 import type { Import } from "../clients/arr";
 import { AppError } from "../clients/http";
+import { airing } from "../clients/sonarr";
 import { type AppName, type Coded, coded, type WaitReason } from "../codes";
 import { addEvent } from "../events";
 import type { Ids } from "../generated/Ids";
@@ -266,12 +267,35 @@ async function jellyfinShows(
   }
 }
 
+/**
+ * What the confirmation says of the seasons of a series: how many episodes have a file, and which
+ * seasons may still get new ones.
+ */
+async function ofSeasons(
+  { apps, db }: Context,
+  job: Job,
+): Promise<{ episodes: number; airing: number[] } | null> {
+  if (job.media !== "series") return null;
+  const sonarr = need(apps.sonarr, "sonarr");
+  const series = (await sonarr.series()).find((s) => s.id === job.appId);
+  let episodes = 0;
+  const onAir: number[] = [];
+  for (const { season } of unitsOf(db, job.id)) {
+    const number = season as number;
+    const found = await sonarr.episodes(job.appId as number, number);
+    episodes += found.filter((e) => e.fileId !== null).length;
+    if (series !== undefined && airing(series, number)) onAir.push(number);
+  }
+  return { episodes, airing: onAir };
+}
+
 /** `copying`, with the copy made: asks for the confirmation. */
 export async function askArchive(ctx: Context, job: Job): Promise<void> {
   const { db, clock } = ctx;
   const files = filesOf(db, job.id);
   const use = await inUse(ctx, job, unitsOf(db, job.id), files);
   const seen = await jellyfinShows(ctx, files);
+  const seasons = await ofSeasons(ctx, job);
   const at = current(db, job);
   if (at === null) return;
   // Whatever it says, the release looks again.
@@ -282,7 +306,14 @@ export async function askArchive(ctx: Context, job: Job): Promise<void> {
       "UPDATE jobs SET selection_hash = ?, jellyfin_seen = ? WHERE id = ?",
     ).run(archiveSelection(files), seen, at.id);
     move(db, at, "copied", clock.now());
-    for (const event of [coded("asked", {}), ...warnings]) {
+    const asked = coded(
+      "asked",
+      seasons === null ? {} : { episodes: seasons.episodes },
+    );
+    if (seasons !== null && seasons.airing.length > 0) {
+      warnings.push(coded("season_airing", { seasons: seasons.airing }));
+    }
+    for (const event of [asked, ...warnings]) {
       addEvent(db, at.id, clock.now(), event);
     }
   })();

@@ -190,6 +190,30 @@ test("a job cannot be cancelled once it deletes", async () => {
   expect(home.job(id).state).toBe("cleaning");
 });
 
+test("a button pressed twice does it once and shows the job", async () => {
+  const movie = home.world.addMovie();
+  const id = await home.archiveMovie(movie.id);
+  await home.until(id, "awaiting_confirmation");
+  const { selectionHash } = confirmationOf(home.db, id)!;
+  const confirm: [string, string][] = [["selection_hash", selectionHash]];
+  expect(await home.ask(`/jobs/${id}/confirm`, confirm)).toBe(id);
+  expect(await home.ask(`/jobs/${id}/confirm`, confirm)).toBe(id);
+  expect(home.codes(id).filter((code) => code === "confirmed")).toHaveLength(1);
+  // Another list was never confirmed.
+  const stale = await home.post(`/jobs/${id}/confirm`, [
+    ["selection_hash", "0".repeat(64)],
+  ]);
+  expect(stale.status).toBe(409);
+
+  const other = home.world.addMovie("Other (2004)", 3);
+  const second = await home.archiveMovie(other.id);
+  expect(await home.ask(`/jobs/${second}/cancel`)).toBe(second);
+  expect(await home.ask(`/jobs/${second}/cancel`)).toBe(second);
+  expect(
+    home.codes(second).filter((code) => code === "cancelled"),
+  ).toHaveLength(1);
+});
+
 test("the worker gets one job at a time, in the order they were asked", async () => {
   const first = home.world.addMovie();
   const second = home.world.addMovie("Other Movie (2004)", 3333);
@@ -453,6 +477,22 @@ test("a unit is not archived twice, nor in two jobs", async () => {
   expect(twice.status).toBe(409);
   expect(home.db.query("SELECT count(*) AS n FROM jobs").get()).toEqual({
     n: 1,
+  });
+  // Nor brought back twice, even with the very same form.
+  home.world.library.delete(VIDEO);
+  home.world.rescan("radarr", movie.id);
+  await home.post("/archived/read");
+  await home.tick();
+  const restore: [string, string][] = [
+    ["kind", "restore"],
+    ["unit", MOVIE],
+  ];
+  await home.ask("/jobs", restore);
+  const second = await home.post("/jobs", restore);
+  expect(second.status).toBe(409);
+  expect(second.text).toContain(MOVIE);
+  expect(home.db.query("SELECT count(*) AS n FROM jobs").get()).toEqual({
+    n: 2,
   });
 });
 
@@ -790,6 +830,7 @@ test("a task that goes on keeps its worker taken for on", async () => {
           bytes_done: i,
           bytes_total: 4,
           file: null,
+          busy: null,
         }),
       },
     );

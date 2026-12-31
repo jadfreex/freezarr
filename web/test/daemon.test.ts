@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { progressOf } from "../src/jobs/progress";
 import type { Job } from "../src/jobs/store";
 import { type House, house } from "./house";
 import type { LibraryFile, Shelf } from "./world";
@@ -546,6 +547,45 @@ test(
     expect(at.said()).toContain(
       "the check expired before it could be delivered",
     );
+  },
+  TEST_MS,
+);
+
+test(
+  "busy between two files: the page says the pause, and the job goes on",
+  async () => {
+    // The worker asks this while it works: busy while the flag is there.
+    const at = await real({ bandwidth: 8, idle: 'test ! -e "$1/busy"\n' });
+    const { home, dir, library } = at;
+    const { movie, content } = longMovie(at);
+    // A third file, after the video, long enough to be seen moving once it goes on.
+    const last = `${MOVIE}/Invented Movie (2003).nfo`;
+    writeFileSync(join(library, last), Buffer.alloc(80 * MIB, "extras"));
+    const id = await home.archiveMovie(movie.id);
+    at.start();
+    await at.wait(() => at.copying() >= 8 * MIB);
+    writeFileSync(join(dir, "busy"), "");
+
+    await at.wait(() => progressOf(home.db, id)?.busy != null);
+    const paused = (await home.get(`/jobs/${id}`)).text;
+    expect(paused).toContain("Paused: the computer of the disk is busy");
+    expect(paused).toContain("says it is busy");
+    expect(paused).not.toContain("MB/s");
+    expect(paused).not.toContain(" left<");
+    expect(home.job(id).waitReason).toBeNull();
+    expect(home.job(id).state).toBe("copying");
+
+    rmSync(join(dir, "busy"));
+    await at.wait(() => progressOf(home.db, id)?.rate != null);
+    const going = (await home.get(`/jobs/${id}`)).text;
+    expect(going).not.toContain("Paused");
+    expect(going).toContain("MB/s");
+    expect(going).toContain(" left<");
+
+    await at.reaches(id, confirmable);
+    expect(readFileSync(join(at.disk, VIDEO))).toEqual(content);
+    await home.confirm(id);
+    await at.reaches(id, (job) => job.state === "done");
   },
   TEST_MS,
 );

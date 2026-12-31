@@ -21,7 +21,8 @@ const config = loadConfig({
   SESSION_SECRET: "session-secret-".padEnd(40, "s"),
   WORKER_TOKEN,
   LIBRARY_PREFIX: "/data/media",
-  RADARR_URL: "http://radarr:7878",
+  // Nothing listens there: the library says that the app does not answer.
+  RADARR_URL: "http://127.0.0.1:1",
   RADARR_API_KEY: "radarr-key",
 });
 
@@ -112,6 +113,7 @@ test("without a session every route but the public ones goes to the sign-in", as
   const open = listed("public").map((r) => `${r.method} ${r.path}`);
   expect(open.sort()).toEqual([
     "GET /app.css",
+    "GET /app.js",
     "GET /healthz",
     "GET /login",
     "POST /login",

@@ -61,7 +61,8 @@ export interface FakeSeries {
   year: number;
   folder: string;
   tvdbId: number;
-  seasons: { number: number; monitored: boolean }[];
+  seasons: { number: number; monitored: boolean; nextAiring?: string }[];
+  status?: string;
   episodes: {
     id: number;
     season: number;
@@ -74,7 +75,14 @@ export interface FakeSeries {
 export const sha = (content: string): string =>
   createHash("sha256").update(content).digest("hex");
 
-const isVideo = (path: string) => path.endsWith(".mkv");
+const isVideo = (path: string) => /\.(mkv|m2ts)$/.test(path);
+
+/** Whether the name of a file says it holds that episode, as `S01E01E02.mkv` holds two. */
+function holds(path: string, season: number, episode: number): boolean {
+  const found = /S(\d+)((?:E\d+)+)[^/]*$/.exec(path);
+  const numbers = found?.[2]?.split("E").slice(1).map(Number) ?? [];
+  return Number(found?.[1]) === season && numbers.includes(episode);
+}
 
 export class World {
   now = 1_000_000_000_000;
@@ -233,7 +241,8 @@ export class World {
       path: this.full(folder),
       tvdbId,
       monitored: true,
-      seasons: series.seasons.map(({ number, monitored }) => ({
+      ...(series.status !== undefined && { status: series.status }),
+      seasons: series.seasons.map(({ number, monitored, nextAiring }) => ({
         seasonNumber: number,
         monitored,
         statistics: {
@@ -242,6 +251,7 @@ export class World {
             .reduce((sum, f) => sum + this.sizeOf(f.path), 0),
           episodeFileCount: series.files.filter((f) => f.season === number)
             .length,
+          ...(nextAiring !== undefined && { nextAiring }),
         },
       })),
     };
@@ -405,6 +415,9 @@ export class World {
           seasonNumber: e.season,
           episodeNumber: e.episode,
           monitored: e.monitored,
+          episodeFileId:
+            series.files.find((f) => holds(f.path, e.season, e.episode))?.id ??
+            0,
         }));
     }
     return 404;
@@ -480,6 +493,7 @@ export class FakeWorker {
       bytes_done: 0,
       bytes_total: 0,
       file: null,
+      busy: null,
     });
     await this.answer(task);
     return task;

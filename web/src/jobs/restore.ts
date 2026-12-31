@@ -95,11 +95,14 @@ export async function findTitle(
 /** The videos of the app, relative to the media folder. */
 async function appVideos(ctx: Context, media: Media, appId: number) {
   const { libraryPrefix } = ctx.config;
-  return (await appFiles(ctx, media, appId)).map(({ path, bytes, season }) => ({
-    path: libraryPath(libraryPrefix, path) ?? path,
-    bytes,
-    season,
-  }));
+  return (await appFiles(ctx, media, appId)).map(
+    ({ id, path, bytes, season }) => ({
+      id,
+      path: libraryPath(libraryPrefix, path) ?? path,
+      bytes,
+      season,
+    }),
+  );
 }
 
 /**
@@ -246,6 +249,35 @@ function jellyfinHas(
 }
 
 /**
+ * The episodes that the confirmation says, as Sonarr counts them: those of its files that
+ * are in a copy that is going to be deleted and are still as copied. A file with two counts two.
+ */
+async function episodesOf(
+  { apps }: Context,
+  appId: number,
+  videos: Awaited<ReturnType<typeof appVideos>>,
+  copies: Manifest[],
+  files: JobFile[],
+): Promise<number> {
+  const copied = videos.filter((video) =>
+    copies.some((copy) =>
+      copy.files.some(
+        (record) =>
+          video.path === `${copy.unit}/${record.path}` &&
+          files.some((f) => f.unit === copy.unit && asCopied(f, record)),
+      ),
+    ),
+  );
+  const ids = new Set<number | null>(copied.map((video) => video.id));
+  let count = 0;
+  for (const season of new Set(copied.map((video) => video.season as number))) {
+    const found = await need(apps.sonarr, "sonarr").episodes(appId, season);
+    count += found.filter((e) => ids.has(e.fileId)).length;
+  }
+  return count;
+}
+
+/**
  * Once the disk and the library have been read: asks before a copy is deleted, if every video is
  * back and recognized, as far as the web can tell. The worker checks it again.
  */
@@ -329,6 +361,10 @@ export async function askDelete(ctx: Context, job: Job): Promise<void> {
   }
   const warning =
     job.state === "checking_library" ? await jellyfinHas(ctx, copies) : null;
+  const episodes =
+    job.media === "series"
+      ? await episodesOf(ctx, job.appId as number, videos, copies, files)
+      : null;
   const at = current(db, job);
   if (at === null) return;
   const refuse = (why: Coded) => failJob(db, at, why, clock.now());
@@ -362,7 +398,8 @@ export async function askDelete(ctx: Context, job: Job): Promise<void> {
       at.id,
     );
     move(db, at, "listed", clock.now());
-    addEvent(db, at.id, clock.now(), coded("asked", {}));
+    const asked = episodes === null ? {} : { episodes };
+    addEvent(db, at.id, clock.now(), coded("asked", asked));
     if (warning !== null) addEvent(db, at.id, clock.now(), warning);
   })();
 }

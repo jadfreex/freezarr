@@ -1,6 +1,7 @@
 // What the person asks for: a job, its confirmation, to give it up or try it again, and to read
 // the disk again. Each one checks on its own: a page may be old.
 
+import type { Database } from "bun:sqlite";
 import { AppError } from "../clients/http";
 import { type Coded, coded, type JobKind } from "../codes";
 import { addEvent } from "../events";
@@ -14,6 +15,7 @@ import { resolveTitle } from "./release";
 import { findTitle, mediaOf, restorable } from "./restore";
 import {
   addTask,
+  askReading,
   copyOf,
   filesOf,
   finishTask,
@@ -125,7 +127,7 @@ export function createArchive(
 
 /** The copies of those units, or the first that has none that will do. */
 function copiesOf(
-  { db }: Context,
+  { db }: Pick<Context, "db">,
   units: string[],
   will: (copy: Manifest) => boolean,
 ): Manifest[] | Coded {
@@ -205,6 +207,10 @@ export function confirmJob(ctx: Context, id: number, hash: string): Outcome {
   return db.transaction((): Outcome => {
     const job = jobById(db, id);
     if (job === null) return unknownJob;
+    // The second press of a button: that list was confirmed, and nothing else is done.
+    if (job.state !== "awaiting_confirmation" && job.confirmedHash === hash) {
+      return { job: id };
+    }
     if (
       job.state !== "awaiting_confirmation" ||
       job.selectionHash === null ||
@@ -249,6 +255,9 @@ function giveUp({ db, clock }: Context, job: Job): Job | null {
       addTask(db, { ...task, rehash: false }, clock.now());
     }
   }
+  // What the worker copied, if anything, shows up as an unfinished copy once the disk is read,
+  // after the temporaries are gone.
+  if (job.kind === "archive" && copying) askReading(db, clock.now());
   addEvent(db, job.id, clock.now(), coded("cancelled", {}));
   return after;
 }
@@ -257,6 +266,8 @@ export function cancelJob(ctx: Context, id: number): Outcome {
   return ctx.db.transaction((): Outcome => {
     const job = jobById(ctx.db, id);
     if (job === null) return unknownJob;
+    // Pressed twice.
+    if (job.state === "cancelled") return { job: id };
     return giveUp(ctx, job) ? { job: id } : refused(coded("too_late", {}));
   })();
 }
@@ -273,49 +284,63 @@ export function retryJob({ db, clock }: Context, id: number): Outcome {
 }
 
 /**
+ * The copies that «bring back what is missing» brings, or why it is not offered: the button
+ * and the request both ask here.
+ */
+export function toBringBack(db: Database, job: Job): Manifest[] | Coded {
+  const { error } = job;
+  // `changed` is what the worker says when it is the one that decides.
+  const missing =
+    error?.code === "only_copy" ||
+    (error?.code === "worker_failed" && error.data.error === "changed");
+  if (job.kind === "archive" || job.state !== "failed" || !missing) {
+    return coded("no_bring_back", {});
+  }
+  const units = unitsOf(db, job.id).map(({ unit }) => unit);
+  const copies = copiesOf({ db }, units, (copy) => copy.release_started);
+  if (!Array.isArray(copies)) return copies;
+  // Of `released` copies only, what is missing does not keep them.
+  if (copies.every((copy) => copy.status === "released")) {
+    const { unit } = copies[0] as Manifest;
+    return coded("not_archived", { unit });
+  }
+  for (const unit of units) {
+    const pending = db
+      .query(
+        `SELECT 1 FROM jobs j JOIN job_units u ON u.job_id = j.id
+         WHERE u.unit = ? AND j.release_started_at IS NOT NULL
+           AND j.state NOT IN ('done', 'cancelled')`,
+      )
+      .get(unit);
+    if (pending !== null) return coded("unit_in_job", { unit });
+  }
+  return copies;
+}
+
+/**
  * A copy that cannot be deleted because the deletion of its original started, and something is
  * missing: the discard, or the restore that found it gone again, is given up and the files are
- * brought back, after which the copy may go. A restore of `released` copies only does not need
- * it: what is missing does not keep them.
+ * brought back, after which the copy may go.
  */
 export function bringBack(ctx: Context, id: number): Promise<Outcome> {
   const { db } = ctx;
   return asking(async () => {
     const job = jobById(db, id);
     if (job === null) return unknownJob;
-    const units = unitsOf(db, id).map(({ unit }) => unit);
-    if (job.kind === "archive" || job.state !== "failed") {
-      return refused(coded("not_failed", {}));
-    }
-    const copies = copiesOf(ctx, units, (copy) => copy.release_started);
+    const copies = toBringBack(db, job);
     if (!Array.isArray(copies)) return refused(copies);
-    if (
-      job.kind === "restore" &&
-      copies.every((copy) => copy.status === "released")
-    ) {
-      const { unit } = copies[0] as Manifest;
-      return refused(coded("not_archived", { unit }));
-    }
     const known = await restorable(ctx, copies);
     if ("refused" in known) return refused(known.refused);
     return db.transaction((): Outcome => {
       const now = jobById(db, id) as Job;
-      if (now.state !== "failed" || !giveUp(ctx, now)) {
-        return refused(coded("not_failed", {}));
+      if (!Array.isArray(toBringBack(db, now)) || !giveUp(ctx, now)) {
+        return refused(coded("no_bring_back", {}));
       }
       return create(ctx, jobOf("restore", copies, known));
     })();
   });
 }
 
-/** Asks the worker for every manifest, unless it is already asked. */
 export function readDisk({ db, clock }: Context): void {
-  db.transaction(() => {
-    const asked = openTasks(db).some(
-      (t) => t.payload.kind === "list_archives" && t.jobId === null,
-    );
-    if (!asked) {
-      addTask(db, { kind: "list_archives", job_id: null }, clock.now());
-    }
-  })();
+  askReading(db, clock.now());
 }

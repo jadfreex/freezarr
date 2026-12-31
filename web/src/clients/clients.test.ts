@@ -77,11 +77,20 @@ test("Sonarr: the library, with the size of each season", async () => {
       tmdbId: null,
       imdbId: "tt0000007",
       monitored: true,
-      seasons: [
-        { number: 0, monitored: false, bytes: 0, files: 0 },
-        { number: 1, monitored: true, bytes: 3_000_000_000, files: 2 },
-        { number: 2, monitored: true, bytes: 5_000_000_000, files: 2 },
-      ],
+      status: "ended",
+      seasons: (
+        [
+          [0, false, 0, 0],
+          [1, true, 3_000_000_000, 2],
+          [2, true, 5_000_000_000, 2],
+        ] as const
+      ).map(([number, monitored, bytes, files]) => ({
+        number,
+        monitored,
+        bytes,
+        files,
+        nextAiring: null,
+      })),
     },
   ]);
   expect(app.calls()).toEqual(["GET /api/v3/series"]);

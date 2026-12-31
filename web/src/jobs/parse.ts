@@ -140,6 +140,7 @@ const progress = object<Progress>({
   bytes_done: count,
   bytes_total: count,
   file: nullable(path),
+  busy: nullable(text),
 });
 
 const fileInfo = object<FileInfo>({

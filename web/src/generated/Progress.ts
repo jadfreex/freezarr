@@ -13,4 +13,8 @@ export type Progress = {
    * The file in hand, relative to the media folder.
    */
   file: RelPath | null;
+  /**
+   * Why the task is held between two files, if it is.
+   */
+  busy: string | null;
 };

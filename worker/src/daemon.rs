@@ -560,6 +560,7 @@ impl Status {
                 bytes_done: 0,
                 bytes_total: 0,
                 file: None,
+                busy: None,
             }),
             cancel: AtomicBool::new(false),
             checked: OnceLock::new(),
@@ -607,10 +608,12 @@ impl Watch for TaskWatch<'_> {
         // A busy machine makes the task wait, not fail. The reports go on meanwhile.
         let mut said = Noted::default();
         while let Some(why) = host::busy(self.busy) {
+            self.status.now().busy = Some(why.clone());
             said.now(Some(format!("waiting: {why}")), "");
             thread::sleep(self.pace);
             self.stop_if_cancelled()?;
         }
+        self.status.now().busy = None;
         said.now(None, "going on");
         Ok(())
     }
