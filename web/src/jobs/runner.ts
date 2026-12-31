@@ -64,7 +64,12 @@ export class Runner {
   /** When the titles that are missing were last asked for. */
   private titledAt = Number.NEGATIVE_INFINITY;
 
-  constructor(private ctx: Context) {}
+  /** What was checked before the web started is not trusted. */
+  private startedAt: number;
+
+  constructor(private ctx: Context) {
+    this.startedAt = ctx.clock.now();
+  }
 
   /**
    * One step of every open job that is not already in one. A step that takes long does not stop
@@ -278,8 +283,7 @@ export class Runner {
         }
         return;
       case "rechecking":
-        if (this.checked(job, files, 0))
-          move(db, job, "rechecked", clock.now());
+        if (this.checked(job, files)) move(db, job, "rechecked", clock.now());
         return;
       case "releasing": {
         // Nothing is deleted while the disk with the other copy is not known to be there.
@@ -288,9 +292,12 @@ export class Runner {
           block(this.ctx, job, reason, null);
           return;
         }
-        // One that goes on after it stopped looks again first, unless it just did.
-        const since = clock.now() - RECHECK_GOOD_MS;
-        if (job.releaseStartedAt !== null && !this.checked(job, files, since)) {
+        // One that goes on after it stopped looks again first.
+        if (job.releaseStartedAt !== null) {
+          if (!this.checked(job, files)) return;
+        } else if (job.updatedAt < this.startedAt) {
+          // Checked before the web started. A wait already sends it back (`block`).
+          move(db, job, "stale", clock.now());
           return;
         }
         return release(this.ctx, job);
@@ -316,14 +323,23 @@ export class Runner {
 
   /**
    * Before anything is deleted: the originals and the copy are compared, and then the
-   * library is listed, as the check of seeding needs the links that there are now. Whether both were done, with
-   * the first one since `since`; if not, the one that is missing is asked for.
+   * library is listed, as the check of seeding needs the links that there are now.
+   * Whether both were done; if not, the one that is missing is asked for.
+   *
+   * A check counts only if it was asked for after the job last stopped (a retry, a wait) and after
+   * the web started, as anything may have been done by hand meanwhile, and ended a short while
+   * ago. `updatedAt` is when it last stopped or changed step.
    */
-  private checked(job: Job, files: JobFile[], since: number): boolean {
+  private checked(job: Job, files: JobFile[]): boolean {
+    const asked = Math.max(job.updatedAt, this.startedAt);
+    const since = this.ctx.clock.now() - RECHECK_GOOD_MS;
     const tasks = tasksOf(this.ctx.db, job.id);
     const done = tasks.filter((t) => t.result?.status === "ok");
     const recheck = done.findLast(
-      (t) => t.payload.kind === "recheck_source" && t.updatedAt >= since,
+      (t) =>
+        t.payload.kind === "recheck_source" &&
+        t.createdAt >= asked &&
+        t.updatedAt >= since,
     );
     if (recheck === undefined) {
       this.give(job, () => this.recheck(job, files));

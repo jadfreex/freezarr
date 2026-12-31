@@ -552,6 +552,47 @@ test(
 );
 
 test(
+  "a video copied back by hand with other content keeps the copy",
+  async () => {
+    const at = await real();
+    const { home, dir, library, disk } = at;
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    at.start();
+    await at.reaches(id, confirmable);
+    await home.confirm(id);
+    await at.reaches(id, (job) => job.state === "done");
+
+    const back = await home.ofUnits("restore", MOVIE);
+    await at.reaches(back, (job) => job.state === "checking_library");
+    const video = join(library, VIDEO);
+    const aside = join(dir, "aside");
+    renameSync(video, aside);
+    await at.reaches(back, (job) => job.state === "failed");
+    expect(home.job(back).error?.code).toBe("videos_changed");
+
+    // Another content, with the size and the date of the one that was copied.
+    const other = readFileSync(aside, "latin1").toUpperCase();
+    writeFileSync(video, other, "latin1");
+    Bun.spawnSync(["touch", "-r", aside, video]);
+    expect(statSync(video, { bigint: true }).mtimeNs).toBe(
+      statSync(aside, { bigint: true }).mtimeNs,
+    );
+    await home.ask(`/jobs/${back}/retry`);
+    await at.reaches(back, confirmable);
+    await home.confirm(back);
+
+    const copy = join(disk, VIDEO);
+    await at.wait(
+      () => home.codes(back).includes("invalidated") || !existsSync(copy),
+    );
+    expect(existsSync(copy)).toBe(true);
+    expect(readFileSync(video, "latin1")).toBe(other);
+  },
+  TEST_MS,
+);
+
+test(
   "busy between two files: the page says the pause, and the job goes on",
   async () => {
     // The worker asks this while it works: busy while the flag is there.

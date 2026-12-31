@@ -49,7 +49,7 @@ A waiting job stays in its state and goes on by itself, checked every minute.
 
 ## When a job fails
 
-The page shows the reason and, under it, what the worker or the app said. Fix the cause and press **Retry**.
+The page shows the reason and, under it, what the worker or the app said. Fix the cause and press **Retry**. What was verified or checked before counts no more: before anything else is deleted, the copy is read again in full, which takes as long as verifying it did.
 
 | Reason | What it means and what to do |
 |---|---|
@@ -160,7 +160,11 @@ rsync -rcnis --exclude='.freezarr*' "/mnt/archive/<unit>/" "user@library-host:/s
 
 With the folder gone, press **Retry** if the archive job is still there as failed; if there is none, archive again.
 
-**A copy whose original deletion had started** cannot be discarded while the library lacks any of its files: finish `clean-source`, or bring back what is missing with `restore` and then run `delete-archive`. If a file is missing and another differs, `restore` refuses: copy the missing one by hand from the disk, as in "Copying by hand".
+**A copy whose original deletion had started** cannot be discarded while the library lacks any of its files. What to do depends on whether its archive job is still there, failed, and **Cancel** answers that it is too late:
+
+- **With that job:** there is only going on. Fix the cause and press **Retry**, which reads the whole copy first. If it stops again while cleaning up: stop the service of the worker, fix what the message names, delete the videos in Sonarr or Radarr if they are still there, run `clean-source <unit>`, start the service and press **Retry**. **Do not use `restore` or `delete-archive`:** nothing is lost, but the title stays taken. If you want to keep it in the library, let the job finish and bring it back from **Archived**.
+- **If `delete-archive` was already used** and **Retry** fails because there is no copy: stop the service, check that the library has everything, run `archive <unit>`, delete the videos in Sonarr or Radarr, run `clean-source <unit>`, start the service and press **Retry**. The job ends, and then it can be brought back. For a job of several seasons, do it with each one whose copy is missing. If **Retry** stops with "A file changed" because the content is no longer the one that was archived, nothing more is deleted and the title stays taken.
+- **Without a job** (everything was done by hand, or the database of the web is new): finish `clean-source`, or bring back what is missing with `restore` and then run `delete-archive`. If a file is missing and another differs, `restore` refuses: copy the missing one by hand from the disk, as in "Copying by hand".
 
 **"Bring back what is missing" refuses** because a cut deletion already took from the disk a file that the library lacks too: copy the rest of what is missing from the disk to the library, as in "Copying by hand", cancel that job and discard again. If the file that is in neither place is a video, freezarr does not delete the copy: copy by hand what is missing, check that the library has everything left on the disk, remove the folder of that copy by hand, cancel the job and press **Read the disk again**.
 

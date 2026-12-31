@@ -366,6 +366,9 @@ export function move(
       `UPDATE jobs SET state = ?, attempt = ?, wait_reason = NULL, wait_data = NULL,
          error_code = NULL, error_data = NULL, updated_at = ? WHERE id = ?`,
     ).run(state, attempt, now, job.id);
+    if (event === "retry") {
+      db.query("UPDATE jobs SET verified_at = NULL WHERE id = ?").run(job.id);
+    }
     if (state === "done" || state === "cancelled") {
       db.query("UPDATE job_units SET active = 0 WHERE job_id = ?").run(job.id);
     }

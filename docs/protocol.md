@@ -21,10 +21,10 @@ All `POST`, JSON, with `Authorization: Bearer <WORKER_TOKEN>`. The worker asks; 
 - `disk` is `{ "state": "ready", "id", "free_bytes", "total_bytes" }` or `{ "state": "missing" }`. `busy` is why the worker is not taking work, or `null`.
 - `phase` is `listing`, `copying`, `verifying` or `deleting`. `file` is relative to the media folder, or `null`. In progress, `busy` is why the task is held between two files.
 - **Another protocol:** the web answers `426` and gives no task, and the worker takes none if `protocol` is not its own. The web says which side to update.
-- **The same task is given until its result arrives**, so the worker can restart in the middle. A repeated result answers `204` and does nothing. When a copy was verified more than 24 hours before the task is handed over, `recheck_source` and `delete_archive` are sent with `rehash: true` and the same `id`; a `clean_source` is closed and made again after a `recheck_source`.
+- **The same task is given until its result arrives**, so the worker can restart in the middle. A repeated result answers `204` and does nothing. When a copy was verified more than 24 hours before the task is handed over, or the job has been retried since, `recheck_source` and `delete_archive` are sent with `rehash: true` and the same `id`; a `clean_source` is closed and made again after a `recheck_source`.
 - The worker reports progress every 5 seconds from receiving a task until its result is delivered. `cancel` stops copying at the end of the block; it is ignored by `clean_source` and `delete_archive`.
 - A result is compact JSON, of at most 16 MiB. A bigger one, or a `413`, is replaced by a `failed` with `unsupported`; a `400`, likewise. If the replacement is refused too, the worker stops asking for tasks.
-- A successful `recheck_source` is good for 5 minutes after its last look; one that could not be delivered in time becomes a `failed`, `busy`, retryable.
+- A successful `recheck_source` is good for 5 minutes after its last look; one that could not be delivered in time becomes a `failed`, `busy`, retryable. And the web asks for originals to be deleted only after a check that it asked for after the job last stopped (a retry or a wait) and after the web started.
 
 ### Tasks
 
