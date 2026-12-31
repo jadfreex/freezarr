@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{FlockOperation, flock};
 use serde_json::{Value, json};
 
 use common::{Install, files};
@@ -22,6 +23,8 @@ const TOKEN: &str = "a-token-of-the-test";
 const MOVIE: &str = "movies/Film (2001)";
 const VIDEO: &str = "Film (2001).mkv";
 const MIB: usize = 1 << 20;
+const NOT_UNDERSTOOD: &str = "the web did not understand the result";
+const TOO_BIG: &str = "the result is bigger than what the web or its proxy accepts";
 /// How long anything has to happen before the test gives up.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -48,6 +51,9 @@ struct Shared {
 /// The daemon, the web it asks and the library and disk it works with.
 struct Setup {
     install: Install,
+    bandwidth: u64,
+    /// Of the web of the test.
+    url: String,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -63,9 +69,7 @@ impl Drop for Daemon {
 impl Setup {
     /// With the library copied at `bandwidth` MiB/s; 0 is as fast as it goes.
     fn new(bandwidth: u64) -> Self {
-        let mut install = Install::local();
-        install.configure(&install.disk_id.clone(), bandwidth);
-
+        let install = Install::local();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -80,10 +84,6 @@ impl Setup {
         let token = install.folder().join("token");
         fs::write(&token, format!("{TOKEN}\n")).unwrap();
         fs::set_permissions(&token, Permissions::from_mode(0o600)).unwrap();
-        install.append(&format!(
-            "[web]\nurl = {url:?}\ntoken_file = {token:?}\npoll_seconds = 1\n\
-             [busy]\nuser_units = [\"backup.service\"]\n"
-        ));
 
         let bin = install.folder().join("bin");
         fs::create_dir(&bin).unwrap();
@@ -100,10 +100,28 @@ impl Setup {
             fs::write(bin.join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(bin.join(name), Permissions::from_mode(0o755)).unwrap();
         }
-        Self { install, shared }
+        let mut setup = Self {
+            install,
+            bandwidth,
+            url: url.clone(),
+            shared,
+        };
+        setup.configure_web(&url);
+        setup
     }
 
-    fn start(&self) -> Daemon {
+    /// Writes the configuration again, with the web at `url`.
+    fn configure_web(&mut self, url: &str) {
+        let id = self.install.disk_id.clone();
+        self.install.configure(&id, self.bandwidth);
+        let token = self.install.folder().join("token");
+        self.install.append(&format!(
+            "[web]\nurl = {url:?}\ntoken_file = {token:?}\npoll_seconds = 1\n\
+             [busy]\nuser_units = [\"backup.service\"]\n"
+        ));
+    }
+
+    fn command(&self) -> Command {
         let log = File::options()
             .create(true)
             .append(true)
@@ -113,11 +131,15 @@ impl Setup {
         let path = format!("{}:{path}", self.install.folder().join("bin").display());
         let mut command = self.install.command(&["daemon"]);
         command.env("PATH", path).stdin(Stdio::null()).stderr(log);
-        for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             command.env_remove(proxy);
             command.env_remove(proxy.to_lowercase());
         }
-        Daemon(command.spawn().unwrap())
+        command
+    }
+
+    fn start(&self) -> Daemon {
+        Daemon(self.command().spawn().unwrap())
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -201,6 +223,35 @@ impl Setup {
         })
     }
 
+    /// Puts on the disk the manifests of `units` units of `records` files each, and returns the
+    /// bytes they take written compact, which is about what a list of them weighs.
+    fn manifests(&self, units: usize, records: usize) -> usize {
+        let long = "x".repeat(200);
+        let mut bytes = 0;
+        for n in 0..units {
+            let unit = format!("movies/Big {n}");
+            let files: Vec<Value> = (0..records)
+                .map(|i| {
+                    json!({
+                        "path": format!("{i:06}-{long}.mkv"), "size": 1, "mtime_ns": "1",
+                        "sha256": "0".repeat(64), "tracked": false
+                    })
+                })
+                .collect();
+            let manifest = json!({
+                "schema": 1, "status": "verified", "release_started": false, "unit": unit,
+                "kind": "movie", "title": "Big", "year": null, "season": null,
+                "ids": { "tvdb": null, "tmdb": null, "imdb": null },
+                "archived_at": "2026-12-30T00:00:00Z", "files": files, "monitoring": null
+            });
+            let text = serde_json::to_vec(&manifest).unwrap();
+            bytes += text.len();
+            fs::create_dir_all(self.install.disk(&unit)).unwrap();
+            fs::write(self.install.disk(&format!("{unit}/.freezarr.json")), text).unwrap();
+        }
+        bytes
+    }
+
     /// The temporaries on the disk and their sizes.
     fn temporaries(&self) -> Vec<(PathBuf, u64)> {
         let Ok(folder) = fs::read_dir(self.install.disk(MOVIE)) else {
@@ -232,6 +283,24 @@ impl Setup {
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A list of the disk, which is the shortest of tasks.
+fn list_archives() -> Value {
+    json!({ "kind": "list_archives", "id": 7, "job_id": null })
+}
+
+/// That a task failed, as said in place of a result that was not taken.
+fn instead(why: &str) -> Value {
+    json!({ "status": "failed", "code": "unsupported", "retryable": false, "message": why })
+}
+
+/// A listener that only tells whether anybody came.
+fn untouched(address: &str) -> (TcpListener, String) {
+    let listener = TcpListener::bind(address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    (listener, at)
 }
 
 /// One request of one connection, which is closed after it.
@@ -330,7 +399,7 @@ fn another_protocol_gets_no_work_and_is_said_so() {
     for status in [426, 200] {
         let setup = Setup::new(0);
         setup.answer(move |_| {
-            let task = json!({ "kind": "list_archives", "id": 7, "job_id": null });
+            let task = list_archives();
             Some((status, json!({ "protocol": 2, "task": task }).to_string()))
         });
         let _daemon = setup.start();
@@ -350,7 +419,7 @@ fn a_result_is_sent_again_until_the_web_has_it() {
         let first = request.kind == "result" && !std::mem::replace(&mut refused, true);
         first.then(|| (500, "later".to_owned()))
     });
-    setup.give(&json!({ "kind": "list_archives", "id": 7, "job_id": null }));
+    setup.give(&list_archives());
     let _daemon = setup.start();
 
     let (first, second) = (setup.result(0), setup.result(1));
@@ -365,42 +434,130 @@ fn a_result_is_sent_again_until_the_web_has_it() {
 }
 
 #[test]
-fn a_result_the_web_does_not_understand_is_replaced_once() {
-    let setup = Setup::new(0);
-    let mut refused = false;
-    setup.answer(move |request| {
-        let first = request.kind == "result" && !std::mem::replace(&mut refused, true);
-        first.then(|| (400, "what is this".to_owned()))
-    });
-    setup.give(&json!({ "kind": "list_archives", "id": 7, "job_id": null }));
-    let _daemon = setup.start();
+fn a_result_the_web_does_not_take_is_replaced_once() {
+    for (status, why) in [(400, NOT_UNDERSTOOD), (413, TOO_BIG)] {
+        let setup = Setup::new(0);
+        let mut refused = false;
+        setup.answer(move |request| {
+            let first = request.kind == "result" && !std::mem::replace(&mut refused, true);
+            first.then(|| (status, "no".to_owned()))
+        });
+        setup.give(&list_archives());
+        let _daemon = setup.start();
 
-    assert_eq!(setup.result(0).body["status"], "ok");
-    let instead = json!({
-        "status": "failed", "code": "unsupported", "retryable": false,
-        "message": "the web did not understand the result"
-    });
-    assert_eq!(setup.result(1).body, instead);
-    setup.polled("poll after it", |_| true);
-    assert_eq!(setup.seen("result").len(), 2);
+        assert_eq!(setup.result(0).body["status"], "ok");
+        assert_eq!(setup.result(1).body, instead(why), "{status}");
+        setup.polled("poll after it", |_| true);
+        assert_eq!(setup.seen("result").len(), 2);
+    }
 }
 
 #[test]
-fn after_two_results_not_understood_no_more_work_is_asked_for() {
+fn a_result_over_16_mib_is_not_sent_and_the_failure_goes_in_its_place() {
     let setup = Setup::new(0);
-    setup.answer(|request| (request.kind == "result").then(|| (400, "no".to_owned())));
-    setup.give(&json!({ "kind": "list_archives", "id": 7, "job_id": null }));
-    let mut daemon = setup.start();
+    assert!(setup.manifests(3, 20_000) > 16 * MIB);
+    setup.give(&list_archives());
+    let _daemon = setup.start();
 
-    setup.wait("message", || {
-        setup.log().contains("no more tasks are asked for")
-    });
-    let polls = setup.seen("poll").len();
-    thread::sleep(Duration::from_secs(3));
-    assert_eq!(setup.seen("poll").len(), polls);
-    assert_eq!(setup.seen("result").len(), 2);
-    // It stays: a service that ended would be started again and ask again.
-    assert!(daemon.0.try_wait().unwrap().is_none());
+    // The first thing that arrives: the list never left.
+    assert_eq!(setup.result(0).body, instead(TOO_BIG));
+    setup.polled("poll after it", |_| true);
+    assert_eq!(setup.seen("result").len(), 1);
+}
+
+#[test]
+fn after_two_results_not_taken_no_more_work_is_asked_for() {
+    for status in [400, 413] {
+        let setup = Setup::new(0);
+        setup.answer(move |request| (request.kind == "result").then(|| (status, "no".to_owned())));
+        setup.give(&list_archives());
+        let mut daemon = setup.start();
+
+        setup.wait("message", || {
+            setup.log().contains("no more tasks are asked for")
+        });
+        let polls = setup.seen("poll").len();
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(setup.seen("poll").len(), polls);
+        assert_eq!(setup.seen("result").len(), 2);
+        // It stays: a service that ended would be started again and ask again.
+        assert!(daemon.0.try_wait().unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_recheck_is_said_to_be_ok_only_while_it_is_fresh() {
+    for late in [false, true] {
+        let setup = Setup::new(0);
+        setup.install.put(&format!("{MOVIE}/{VIDEO}"), b"a video");
+        let mut command = setup.command();
+        // 5 s instead of the 5 minutes: less than the wait before trying again.
+        command.args(["--recheck-expires-after", "5"]);
+        let _daemon = Daemon(command.spawn().unwrap());
+        let task = setup.copy_task();
+        setup.give(&task);
+        let copied = setup.result(1).body["output"]["units"][0]["files"].clone();
+
+        let mut refused = !late;
+        setup.answer(move |request| {
+            let first = request.kind == "result" && !std::mem::replace(&mut refused, true);
+            first.then(|| (500, "down".to_owned()))
+        });
+        setup.give(&json!({
+            "kind": "recheck_source", "id": 4, "job_id": 1,
+            "units": [{ "unit": MOVIE, "files": copied }],
+            "rehash": false, "release_started": false
+        }));
+        let ok = json!({ "status": "ok", "output": { "kind": "recheck_source" } });
+        assert_eq!(setup.result(2).body, ok);
+        if late {
+            let expired = json!({
+                "status": "failed", "code": "busy", "retryable": true,
+                "message": "the check expired before it could be delivered"
+            });
+            assert_eq!(setup.result(3).body, expired);
+        }
+        setup.polled("poll after it", |_| true);
+        assert_eq!(setup.seen("result").len(), if late { 4 } else { 3 });
+    }
+}
+
+#[test]
+fn http_to_another_machine_does_not_start_and_sends_nothing() {
+    let mut setup = Setup::new(0);
+    // Loopback too, but not one of the three that are taken: what is sent there is seen.
+    let (other, at) = untouched("127.0.0.2:0");
+    for url in [
+        "http://freezarr.example.com".to_owned(),
+        "http://localhost:80@freezarr.example.com".to_owned(),
+        format!("http://{at}"),
+        format!("http://localhost:80@{at}"),
+    ] {
+        setup.configure_web(&url);
+        let before = setup.log().len();
+        let mut daemon = setup.start();
+        setup.wait("end", || daemon.0.try_wait().unwrap().is_some());
+        assert!(!daemon.0.wait().unwrap().success(), "{url}");
+        let said = setup.log().split_off(before);
+        assert!(said.contains("has to start with https://"), "{url}: {said}");
+        assert!(other.accept().is_err(), "{url}: something was sent");
+    }
+    assert!(setup.seen("poll").is_empty());
+}
+
+#[test]
+fn a_proxy_of_the_environment_is_given_nothing_meant_for_this_machine() {
+    let setup = Setup::new(0);
+    let (proxy, at) = untouched("127.0.0.1:0");
+    let mut command = setup.command();
+    for name in ["HTTP_PROXY", "ALL_PROXY"] {
+        command.env(name, format!("http://{at}"));
+    }
+    let _daemon = Daemon(command.spawn().unwrap());
+
+    setup.polled("poll", |_| true);
+    assert!(setup.url.starts_with("http://127.0.0.1:"));
+    assert!(proxy.accept().is_err(), "the proxy was given something");
 }
 
 #[test]
@@ -436,12 +593,8 @@ fn a_cancelled_copy_stops_and_leaves_nothing() {
     assert_eq!(result["retryable"], false);
     assert!(started.elapsed() < Duration::from_secs(15));
     assert_eq!(setup.on_disk(), Vec::<String>::new());
-    assert_eq!(
-        fs::metadata(setup.install.library(&format!("{MOVIE}/{VIDEO}")))
-            .unwrap()
-            .len(),
-        20 << 20
-    );
+    let original = setup.install.library(&format!("{MOVIE}/{VIDEO}"));
+    assert_eq!(fs::metadata(original).unwrap().len(), 20 * MIB as u64);
 }
 
 #[test]
@@ -510,6 +663,41 @@ fn a_busy_machine_holds_a_deletion_that_no_cancel_stops() {
     let result = setup.result(3).body;
     assert_eq!(result["output"]["kind"], "delete_archive", "{result}");
     assert_eq!(setup.on_disk(), Vec::<String>::new());
+}
+
+#[test]
+fn while_a_command_has_the_disk_the_library_is_not_looked_at() {
+    let setup = Setup::new(0);
+    setup.install.put(&format!("{MOVIE}/{VIDEO}"), b"a video");
+    // As a command run by hand holds it.
+    let held = File::open(setup.install.disk("")).unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+    setup.give(&json!({
+        "kind": "inspect", "id": 1, "job_id": 1, "units": [{ "unit": MOVIE }]
+    }));
+    let _daemon = setup.start();
+
+    let result = setup.result(0).body;
+    assert_eq!(result["code"], "busy", "{result}");
+    assert_eq!(result["retryable"], true);
+    let poll = setup.seen("poll").swap_remove(0).body;
+    assert_eq!(poll["disk"]["state"], "ready", "{poll}");
+    let busy = poll["busy"].as_str().unwrap_or_default();
+    assert!(busy.contains("using the disk"), "{poll}");
+}
+
+#[test]
+fn a_machine_that_cannot_be_asked_counts_as_busy() {
+    let setup = Setup::new(0);
+    let mut command = setup.command();
+    // Neither the script of the test nor any `systemctl`.
+    command.env("PATH", "/nonexistent");
+    let _daemon = Daemon(command.spawn().unwrap());
+
+    setup.polled("busy poll", |body| {
+        let why = body["busy"].as_str().unwrap_or_default();
+        why.starts_with("cannot ask systemd about backup.service")
+    });
 }
 
 #[test]

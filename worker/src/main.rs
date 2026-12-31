@@ -36,7 +36,11 @@ enum Command {
     /// Serve one folder to the executor over the standard input and output.
     Agent(agent::Args),
     /// Ask the web for work and do it, until stopped.
-    Daemon,
+    Daemon {
+        /// For the tests: a recheck that ended well is good for less than its 5 minutes.
+        #[arg(long, hide = true)]
+        recheck_expires_after: Option<u64>,
+    },
     /// Try the archive disk and, if it will do, mark it and print its id.
     InitDisk,
     /// Check the configuration, the disk, the connection, the versions and the space.
@@ -80,7 +84,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cli.command {
         Command::Agent(args) => agent::run(args),
-        Command::Daemon => daemon::run(&path()?),
+        Command::Daemon {
+            recheck_expires_after,
+        } => daemon::run(&path()?, recheck_expires_after),
         Command::InitDisk => commands::init_disk(&path()?),
         Command::Check => commands::check(&path()?),
         Command::Inspect(Unit { unit }) => commands::inspect(&path()?, unit),

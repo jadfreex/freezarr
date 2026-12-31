@@ -8,9 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, ensure};
 use serde_json::Value;
@@ -28,7 +28,7 @@ use crate::protocol::web::{
 };
 use crate::protocol::{PROTOCOL, ProtocolVersion, RelPath, UnitPath};
 use crate::watch::Watch;
-use crate::web::{Answer, Web};
+use crate::web::{self, Answer, Web};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -39,32 +39,37 @@ const LONGEST_WAIT: Duration = Duration::from_secs(300);
 const POLL_PATIENCE: Duration = Duration::from_secs(30);
 const PROGRESS_PATIENCE: Duration = Duration::from_secs(10);
 const RESULT_PATIENCE: Duration = Duration::from_secs(120);
+/// The longest body that the web takes.
+const WEB_LIMIT: usize = 16 << 20;
+/// How long what a recheck found may be said, from its last look at the library.
+const RECHECK_GOOD_FOR: Duration = Duration::from_secs(5 * 60);
 const NOT_UNDERSTOOD: &str = "the web did not understand the result";
+const TOO_BIG: &str = "the result is bigger than what the web or its proxy accepts";
+const EXPIRED: &str = "the check expired before it could be delivered";
 
-pub fn run(path: &Path) -> anyhow::Result<()> {
+pub fn run(path: &Path, recheck_expires_after: Option<u64>) -> anyhow::Result<()> {
     let config = config::load(path)?;
     let web = config
         .web
         .as_ref()
         .context("the daemon needs the [web] section of the configuration")?;
-    ensure!(
-        web.url.starts_with("https://") || web.url.starts_with("http://"),
-        "web.url is not an http or https URL"
-    );
     let token = read_token(&web.token_file)?;
     let pace = Duration::from_secs(web.poll_seconds.max(1));
+    let client = Web::new(&web.url, &token)?;
     eprintln!(
         "freezarr-worker {VERSION}: asking {} every {} s",
         web.url,
         pace.as_secs()
     );
-    if in_the_clear(&web.url) {
-        eprintln!("warning: web.url is not https: the token travels in the clear");
-    }
+    // It can only be shortened: an old check is never let through.
+    let recheck_good_for = recheck_expires_after.map_or(RECHECK_GOOD_FOR, |seconds| {
+        RECHECK_GOOD_FOR.min(Duration::from_secs(seconds))
+    });
     let daemon = Daemon {
-        web: Web::new(&web.url, &token),
+        web: client,
         config,
         pace,
+        recheck_good_for,
     };
     daemon.serve()
 }
@@ -77,23 +82,12 @@ fn read_token(path: &Path) -> anyhow::Result<String> {
     Ok(token.to_owned())
 }
 
-/// Plain HTTP to anything but this machine.
-fn in_the_clear(url: &str) -> bool {
-    url.strip_prefix("http://").is_some_and(|rest| {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        !["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
-            authority
-                .strip_prefix(host)
-                .is_some_and(|port| port.is_empty() || port.starts_with(':'))
-        })
-    })
-}
-
 struct Daemon {
     config: Config,
     web: Web,
     /// Between one question and the next.
     pace: Duration,
+    recheck_good_for: Duration,
 }
 
 /// What the web handed out.
@@ -145,7 +139,7 @@ impl Daemon {
         let answer = self
             .web
             .post("/api/worker/poll", &request, POLL_PATIENCE)
-            .map_err(|e| format!("cannot reach the web: {e}"))?;
+            .map_err(|e| cannot_ask(&e))?;
         given(&answer)
     }
 
@@ -214,14 +208,15 @@ impl Daemon {
     }
 
     /// Runs `work` and delivers its result, with signs of life all along. Whether the web
-    /// understood what was said of the task.
+    /// took what was said of the task.
     fn reported(&self, id: u64, work: impl FnOnce(&Status) -> TaskResult) -> bool {
         let status = Status::new();
         thread::scope(|scope| {
             let (done, over) = mpsc::channel::<()>();
             let (web, status) = (&self.web, &status);
             scope.spawn(move || report(web, id, status, &over));
-            let delivered = self.deliver(id, work(status));
+            let result = work(status);
+            let delivered = self.deliver(id, result, status.checked.get().copied());
             drop(done);
             delivered
         })
@@ -242,9 +237,11 @@ impl Daemon {
                 release_started,
                 ..
             } => {
-                self.with_engine(task, watch, |e| {
+                let looked = self.with_engine(task, watch, |e| {
                     e.recheck_source(units, *rehash, *release_started)
                 })?;
+                // One task, one result: nothing was there before.
+                let _ = watch.status.checked.set(looked);
                 Output::RecheckSource {}
             }
             Task::CleanSource { job_id, units, .. } => Output::CleanSource {
@@ -280,15 +277,7 @@ impl Daemon {
     }
 
     fn list_archives(&self) -> Result<Output, Failure> {
-        let disk = self.ready_disk()?;
-        let (manifests, unreadable) = disk.manifests()?;
-        // A disk that went away half way gives a shorter list, which the web would take for all
-        // there is.
-        disk.check()?;
-        Ok(Output::ListArchives {
-            manifests,
-            unreadable,
-        })
+        listed(&self.ready_disk()?, || {})
     }
 
     /// Runs `work` with one connection to the library for the whole task.
@@ -306,56 +295,114 @@ impl Daemon {
         work(&mut engine)
     }
 
-    /// Tries until the web has the result. One that it does not understand is not sent
-    /// again: that the task failed goes in its place, and `false` is that it did not understand
-    /// that either.
-    fn deliver(&self, id: u64, mut result: TaskResult) -> bool {
+    /// Tries until the web has the result. One that it does not take is not sent again:
+    /// that the task failed goes in its place, and `false` is that it did not take that either.
+    ///
+    /// `checked` is when a recheck last looked at the library. Its `ok` is said for a while only,
+    /// as the web counts its age from when it gets it.
+    fn deliver(&self, id: u64, mut result: TaskResult, checked: Option<SystemTime>) -> bool {
         let path = format!("/api/worker/tasks/{id}/result");
         let mut trouble = Trouble::new();
         let mut replaced = false;
         loop {
-            match self.web.post(&path, &result, RESULT_PATIENCE) {
-                Ok(answer) if (200..300).contains(&answer.status) => {
-                    trouble.over();
-                    return true;
-                }
-                // 413: longer than the web, or its proxy, takes. The same would be refused for
-                // good.
-                Ok(Answer {
-                    status: status @ (400 | 413),
-                    ..
-                }) => {
-                    if replaced {
-                        return false;
-                    }
-                    eprintln!("task {id}: {NOT_UNDERSTOOD} ({status}): saying that it failed");
-                    result = TaskResult::Failed {
-                        code: ErrorCode::Unsupported,
-                        retryable: false,
-                        message: NOT_UNDERSTOOD.to_owned(),
-                    };
-                    replaced = true;
-                }
-                Ok(answer) => trouble.wait(format!(
-                    "task {id}: the web answered {} to its result",
-                    answer.status
-                )),
-                Err(e) => trouble.wait(format!("task {id}: cannot deliver its result: {e}")),
+            // Looked at before each send: any of them may be the one that arrives.
+            let ok = matches!(result, TaskResult::Ok { .. });
+            if ok && checked.is_some_and(|since| expired(since, self.recheck_good_for)) {
+                eprintln!("task {id}: {EXPIRED}");
+                result = TaskResult::Failed {
+                    code: ErrorCode::Busy,
+                    retryable: true,
+                    message: EXPIRED.to_owned(),
+                };
             }
+            let body = web::json(&result);
+            let refused = if body.len() > WEB_LIMIT {
+                // Not sent: the web closes without reading it whole, and what is seen here may
+                // be a connection that fails rather than its 413.
+                Some((TOO_BIG, format!("{} bytes", body.len())))
+            } else {
+                match self.web.send(&path, &body, RESULT_PATIENCE) {
+                    Ok(answer) if (200..300).contains(&answer.status) => {
+                        trouble.over();
+                        return true;
+                    }
+                    Ok(Answer { status: 400, .. }) => Some((NOT_UNDERSTOOD, "400".to_owned())),
+                    // From the web, or from a proxy that takes less.
+                    Ok(Answer { status: 413, .. }) => Some((TOO_BIG, "413".to_owned())),
+                    Ok(answer) => {
+                        trouble.wait(format!(
+                            "task {id}: the web answered {} to its result",
+                            answer.status
+                        ));
+                        None
+                    }
+                    Err(e) => {
+                        trouble.wait(format!("task {id}: cannot deliver its result: {e}"));
+                        None
+                    }
+                }
+            };
+            let Some((why, detail)) = refused else {
+                continue;
+            };
+            if replaced {
+                return false;
+            }
+            eprintln!("task {id}: {why} ({detail}): saying that it failed");
+            result = TaskResult::Failed {
+                code: ErrorCode::Unsupported,
+                retryable: false,
+                message: why.to_owned(),
+            };
+            replaced = true;
         }
     }
+}
+
+/// Every manifest of the disk. `then` runs once they are read: the tests take the disk away
+/// there.
+fn listed(disk: &Disk, then: impl FnOnce()) -> Result<Output, Failure> {
+    let (manifests, unreadable) = disk.manifests()?;
+    then();
+    // A disk that went away half way gives a shorter list, which the web would take for all
+    // there is.
+    disk.check()?;
+    Ok(Output::ListArchives {
+        manifests,
+        unreadable,
+    })
+}
+
+/// Whether what was seen `since` is too old to be said. By the wall clock, which goes on
+/// while the machine sleeps, as `Instant` does not on Linux. A clock that went back says nothing
+/// of how old it is.
+fn expired(since: SystemTime, good_for: Duration) -> bool {
+    !matches!(SystemTime::now().duration_since(since), Ok(age) if age < good_for)
 }
 
 /// The web takes nothing that this says: no more tasks are asked for until the service is
 /// restarted.
 fn give_up() -> ! {
     eprintln!(
-        "the web did not understand that either: no more tasks are asked for until the service \
-         is restarted. Check that the web and the worker are of the same version"
+        "the web did not take that either: no more tasks are asked for until the service is \
+         restarted. Check that the web and the worker are of the same version"
     );
     loop {
         thread::park();
     }
+}
+
+/// Why the web could not be asked.
+fn cannot_ask(error: &ureq::Error) -> String {
+    let error = error.to_string();
+    // What rustls says of a certificate that no root vouches for, or that is not right.
+    if error.contains("invalid peer certificate") {
+        return format!(
+            "cannot reach the web: its certificate is not trusted ({error}); a private CA goes \
+             in the roots of the system, or in the file that SSL_CERT_FILE names"
+        );
+    }
+    format!("cannot reach the web: {error}")
 }
 
 /// What the web's answer to a poll gives to do. Whatever is not understood is left alone.
@@ -497,6 +544,8 @@ fn report(web: &Web, id: u64, status: &Status, over: &Receiver<()>) {
 struct Status {
     now: Mutex<Progress>,
     cancel: AtomicBool,
+    /// When a recheck that ended well last looked at the library.
+    checked: OnceLock<SystemTime>,
 }
 
 impl Status {
@@ -509,6 +558,7 @@ impl Status {
                 file: None,
             }),
             cancel: AtomicBool::new(false),
+            checked: OnceLock::new(),
         }
     }
 
@@ -722,21 +772,29 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_http_to_another_machine_is_in_the_clear() {
-        for url in [
-            "https://freezarr.example.com",
-            "http://localhost:8080",
-            "http://127.0.0.1",
-            "http://[::1]:8080/",
-        ] {
-            assert!(!in_the_clear(url), "{url}");
-        }
-        for url in [
-            "http://freezarr.example.com",
-            "http://localhost.example.com:8080",
-            "http://127.0.0.1.example.com",
-        ] {
-            assert!(in_the_clear(url), "{url}");
-        }
+    fn what_a_recheck_found_expires() {
+        let now = SystemTime::now();
+        let ago = |seconds| now - Duration::from_secs(seconds);
+        assert!(!expired(now, RECHECK_GOOD_FOR));
+        assert!(!expired(ago(290), RECHECK_GOOD_FOR));
+        assert!(expired(ago(300), RECHECK_GOOD_FOR));
+        // Hours of a web that was down, or of a machine asleep.
+        assert!(expired(ago(3 * 3600), RECHECK_GOOD_FOR));
+        // The clock went back.
+        assert!(expired(now + Duration::from_secs(60), RECHECK_GOOD_FOR));
+    }
+
+    #[test]
+    fn a_disk_that_goes_away_while_it_is_listed_gives_no_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = archive::init(dir.path()).unwrap();
+        let disk = Disk::open(dir.path(), &id).unwrap();
+        assert!(matches!(
+            listed(&disk, || {}),
+            Ok(Output::ListArchives { .. })
+        ));
+        let mark = dir.path().join(archive::MARK);
+        let result = listed(&disk, || fs::remove_file(&mark).unwrap());
+        assert!(matches!(result, Err(f) if f.code == ErrorCode::DiskMissing));
     }
 }

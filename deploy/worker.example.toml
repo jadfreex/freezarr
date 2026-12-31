@@ -18,7 +18,7 @@ min_free_gib = 20            # space to leave free on the disk
 min_free_gib = 10            # space to leave free in the library when something comes back
 
 [web]                        # only for daemon mode
-url = "https://freezarr.example.com"
+url = "https://freezarr.example.com"    # has to be https, except to this machine
 token_file = "/home/user/.config/freezarr/token"  # must be readable only by its owner
 poll_seconds = 10
 

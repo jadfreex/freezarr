@@ -16,7 +16,8 @@ thiserror = "2"
 toml = "1"
 # Without this, every `deny_unknown_fields` on an enum prints a warning: it has no TypeScript side.
 ts-rs = { version = "12", features = ["no-serde-warnings"] }
-ureq = { version = "3", features = ["json"] }
+# `platform-verifier`: the certificate of the web is checked against the roots of the system.
+ureq = { version = "3", features = ["platform-verifier"] }
 
 [dev-dependencies]
 # The tests of the commands type at a terminal of their own.
