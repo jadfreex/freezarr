@@ -40,7 +40,13 @@ export interface Codes {
   season_in_several_folders: { folders: string[] };
   season_in_series_folder: { folder: string };
   season_folder_shared: { folder: string };
-  movie_in_another_folder: { folder: string; other: string };
+  /** `other` is the folder of another title of the same app, which `folder` shares. */
+  folder_of_another: {
+    media: "movie" | "series";
+    relation: "same" | "inside" | "contains";
+    folder: string;
+    other: string;
+  };
 
   // Why a unit waits for a torrent, and what deleting it will not free.
   links_without_client: { file: string };

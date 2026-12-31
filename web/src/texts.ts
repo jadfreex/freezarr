@@ -153,8 +153,14 @@ const en: Texts = {
       `The files of this season are loose in the folder of the series, ${folder}.`,
     season_folder_shared: ({ folder }) =>
       `The folder ${folder} also has files of another season.`,
-    movie_in_another_folder: ({ folder, other }) =>
-      `The folder ${folder} is inside the folder of another movie, ${other}.`,
+    folder_of_another: ({ media, relation, folder, other }) => {
+      const how = {
+        same: "is also",
+        inside: "is inside",
+        contains: "contains",
+      };
+      return `The folder ${folder} ${how[relation]} the folder of another ${media}, ${other}.`;
+    },
 
     links_without_client: ({ file }) =>
       `${file} has more than one hard link, so something else still uses it. Without ` +
@@ -274,8 +280,15 @@ const es: Texts = {
       `Los archivos de esta temporada están sueltos en la carpeta de la serie, ${folder}.`,
     season_folder_shared: ({ folder }) =>
       `La carpeta ${folder} tiene además archivos de otra temporada.`,
-    movie_in_another_folder: ({ folder, other }) =>
-      `La carpeta ${folder} está dentro de la carpeta de otra película, ${other}.`,
+    folder_of_another: ({ media, relation, folder, other }) => {
+      const how = {
+        same: "es también la",
+        inside: "está dentro de la",
+        contains: "contiene la",
+      };
+      const what = media === "movie" ? "película" : "serie";
+      return `La carpeta ${folder} ${how[relation]} de otra ${what}, ${other}.`;
+    },
 
     links_without_client: ({ file }) =>
       `${file} tiene más de un enlace, así que algo más lo sigue usando. Sin qBittorrent ` +

@@ -2,7 +2,7 @@
 // whole folder is what gets copied and then cleaned, so a doubtful one is refused.
 
 import type { Movie } from "../clients/radarr";
-import type { EpisodeFile } from "../clients/sonarr";
+import type { EpisodeFile, Series } from "../clients/sonarr";
 import { type Coded, coded } from "../codes";
 
 export interface Video {
@@ -45,17 +45,56 @@ const outside = (path: string): Found => ({
   refused: coded("path_outside_library", { path }),
 });
 
-/** `files` are those of every season of the series. */
+/** A folder as it is compared: without the slashes that say nothing. */
+const tidy = (path: string): string =>
+  path.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+
+/**
+ * The refusal if another title of the same app is at `folder`, above it or under it, by whole
+ * folders: `X` does not hold `X 2`. Its video would be cleaned as a leftover, without passing
+ * through its app.
+ */
+function ofAnother(
+  prefix: string,
+  media: "movie" | "series",
+  folder: string,
+  id: number,
+  library: { id: number; path: string }[],
+): Coded | null {
+  // Compared as the app says them: another title may even be at the media folder.
+  const own = `${tidy(`${prefix}/${folder}`)}/`;
+  for (const other of library) {
+    if (other.id === id) continue;
+    const path = tidy(other.path);
+    const theirs = `${path}/`;
+    const inside = own.startsWith(theirs);
+    const contains = theirs.startsWith(own);
+    if (!inside && !contains) continue;
+    return coded("folder_of_another", {
+      media,
+      relation: inside && contains ? "same" : inside ? "inside" : "contains",
+      folder,
+      other: libraryPath(prefix, path) ?? path,
+    });
+  }
+  return null;
+}
+
+/**
+ * `library` is every series of Sonarr, with files or without, and `files` those of every season
+ * of this one.
+ */
 export function seasonUnit(
   prefix: string,
-  seriesPath: string,
+  series: Pick<Series, "id" | "path">,
+  library: Pick<Series, "id" | "path">[],
   files: EpisodeFile[],
   season: number,
 ): Found {
   const own = files.filter((file) => file.season === season);
   if (own.length === 0) return { refused: coded("no_files", {}) };
-  const series = libraryPath(prefix, seriesPath);
-  if (series === null) return outside(seriesPath);
+  const root = libraryPath(prefix, series.path);
+  if (root === null) return outside(series.path);
 
   const located: { file: EpisodeFile; path: string }[] = [];
   for (const file of own) {
@@ -69,7 +108,7 @@ export function seasonUnit(
     return { refused: coded("season_in_several_folders", { folders }) };
   }
   // Also never a folder above it.
-  if (!folder.startsWith(`${series}/`)) {
+  if (!folder.startsWith(`${root}/`)) {
     return { refused: coded("season_in_series_folder", { folder }) };
   }
   // All that is under the folder goes with the season.
@@ -79,6 +118,8 @@ export function seasonUnit(
       libraryPath(prefix, file.path)?.startsWith(`${folder}/`),
   );
   if (shared) return { refused: coded("season_folder_shared", { folder }) };
+  const taken = ofAnother(prefix, "series", folder, series.id, library);
+  if (taken !== null) return { refused: taken };
 
   return {
     unit: folder,
@@ -90,7 +131,7 @@ export function seasonUnit(
   };
 }
 
-/** `library` is every movie of Radarr. */
+/** `library` is every movie of Radarr, with a file or without. */
 export function movieUnit(
   prefix: string,
   movie: Movie,
@@ -105,16 +146,8 @@ export function movieUnit(
     const detail = "the file is not in the folder of the movie";
     return { refused: coded("app_bad_answer", { app: "radarr", detail }) };
   }
-
-  // Compared as Radarr says them: another movie may even be at the media folder.
-  const own = `${prefix}/${folder}`;
-  for (const other of library) {
-    const theirs = other.path.replace(/\/+$/, "");
-    if (other.id !== movie.id && `${own}/`.startsWith(`${theirs}/`)) {
-      const data = { folder, other: theirs };
-      return { refused: coded("movie_in_another_folder", data) };
-    }
-  }
+  const taken = ofAnother(prefix, "movie", folder, movie.id, library);
+  if (taken !== null) return { refused: taken };
 
   const { id: fileId, bytes } = movie.file;
   return {

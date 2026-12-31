@@ -40,17 +40,19 @@ const movie = (id: number, folder: string, file = "video.mkv"): Movie => ({
   file: { id: id * 10, path: `${PREFIX}/${folder}/${file}`, bytes: 100 },
 });
 
+/** A movie that Radarr knows of and has no file for. */
+const fileless = (id: number, folder: string): Movie => ({
+  ...movie(id, folder),
+  hasFile: false,
+  bytes: 0,
+  file: null,
+});
+
 const refusal = (found: Found) => ("refused" in found ? found.refused : null);
 
 test("a movie is its folder", () => {
   const mine = movie(1, "movies/A (2001)");
-  const others = [
-    // Its name starts the same, and that is all.
-    movie(2, "movies/A (2001) Extended"),
-    movie(3, "movies/A"),
-    movie(4, "movies/B"),
-  ];
-  expect(movieUnit(PREFIX, mine, [mine, ...others])).toEqual({
+  expect(movieUnit(PREFIX, mine, [mine, movie(2, "movies/B")])).toEqual({
     unit: "movies/A (2001)",
     videos: [{ path: "video.mkv", fileId: 10, bytes: 100 }],
   });
@@ -60,58 +62,92 @@ test("a movie is its folder", () => {
   });
 });
 
-test("the movies that are refused", () => {
-  const collection = movie(9, "movies/Collection");
-  const inside = movie(1, "movies/Collection/A (2001)");
-  const same = movie(2, "movies/Collection");
-  const atRoot = { ...movie(3, "movies/C"), path: PREFIX };
-  const mine = movie(1, "movies/A");
+test("a movie that shares its folder with another is refused", () => {
+  const cases: [string, string, "same" | "inside" | "contains" | null][] = [
+    ["movies/X", "movies/X", "same"],
+    ["movies/X/A", "movies/X", "inside"],
+    ["movies/X", "movies/X/B", "contains"],
+    ["movies/X", "movies/X/B/C", "contains"],
+    // By whole folders: these only start with the same letters.
+    ["movies/X", "movies/X 2", null],
+    ["movies/X 2", "movies/X", null],
+    ["movies/X", "movies/Y", null],
+  ];
+  for (const [own, other, relation] of cases) {
+    const mine = movie(1, own);
+    // With a file or without it, it counts.
+    for (const theirs of [movie(2, other), fileless(2, other)]) {
+      const found = movieUnit(PREFIX, mine, [mine, theirs]);
+      expect([own, other, refusal(found)]).toEqual([
+        own,
+        other,
+        relation === null
+          ? null
+          : {
+              code: "folder_of_another",
+              data: { media: "movie", relation, folder: own, other },
+            },
+      ]);
+    }
+  }
 
-  const cases: [string, Movie, Movie[], string][] = [
-    ["inside another", inside, [collection], "movie_in_another_folder"],
-    ["the folder of another", same, [collection], "movie_in_another_folder"],
-    ["another at the media folder", mine, [atRoot], "movie_in_another_folder"],
-    ["without a file", { ...mine, file: null }, [], "no_files"],
+  // One at the media folder holds them all.
+  const mine = movie(1, "movies/A");
+  const atRoot = { ...fileless(2, "movies/B"), path: `${PREFIX}/` };
+  expect(refusal(movieUnit(PREFIX, mine, [mine, atRoot]))).toMatchObject({
+    data: { relation: "inside", other: PREFIX },
+  });
+  // Doubled slashes do not hide a shared folder.
+  const doubled = { ...fileless(2, "movies/B"), path: `${PREFIX}//movies/A/` };
+  expect(refusal(movieUnit(PREFIX, mine, [mine, doubled]))).toMatchObject({
+    data: { relation: "same", other: "movies/A" },
+  });
+});
+
+test("the other movies that are refused", () => {
+  const mine = movie(1, "movies/A");
+  const cases: [string, Movie, string][] = [
+    ["without a file", { ...mine, file: null }, "no_files"],
     [
       "outside the library",
       { ...mine, path: "/other/movies/A" },
-      [],
       "path_outside_library",
     ],
     [
       "its file outside the library",
       { ...mine, file: { id: 1, path: "/other/a.mkv", bytes: 1 } },
-      [],
       "path_outside_library",
     ],
     [
       "its file outside its folder",
       { ...mine, file: { id: 1, path: `${PREFIX}/movies/a.mkv`, bytes: 1 } },
-      [],
       "app_bad_answer",
     ],
     [
       "the media folder itself",
       { ...mine, path: PREFIX },
-      [],
       "path_outside_library",
     ],
   ];
-  for (const [name, subject, library, code] of cases) {
-    const found = movieUnit(PREFIX, subject, [subject, ...library]);
+  for (const [name, subject, code] of cases) {
+    const found = movieUnit(PREFIX, subject, [subject]);
     expect([name, refusal(found)?.code]).toEqual([name, code]);
   }
 });
 
-const SERIES = `${PREFIX}/tv/Serie (2001)`;
+const SERIES = { id: 7, path: `${PREFIX}/tv/Serie (2001)` };
 
 let next = 0;
 const file = (season: number, path: string): EpisodeFile => ({
   id: ++next,
   season,
-  path: path.startsWith("/") ? path : `${SERIES}/${path}`,
+  path: path.startsWith("/") ? path : `${SERIES.path}/${path}`,
   bytes: 100,
 });
+
+/** A season of `series`, with nothing else in Sonarr. */
+const alone = (files: EpisodeFile[], series = SERIES) =>
+  seasonUnit(PREFIX, series, [series], files, 2);
 
 test("a season is the folder that holds its files", () => {
   const files = [
@@ -121,7 +157,7 @@ test("a season is the folder that holds its files", () => {
     // Its folder starts like the one of season 2.
     file(3, "Season 02 specials/e1.mkv"),
   ];
-  const found = seasonUnit(PREFIX, SERIES, files, 2);
+  const found = alone(files);
   expect(found).toEqual({
     unit: "tv/Serie (2001)/Season 02",
     videos: [
@@ -130,10 +166,40 @@ test("a season is the folder that holds its files", () => {
     ],
   });
   // A trailing slash in the folder of the series changes nothing.
-  expect(seasonUnit(PREFIX, `${SERIES}/`, files, 2)).toEqual(found);
+  expect(alone(files, { ...SERIES, path: `${SERIES.path}/` })).toEqual(found);
 });
 
-test("the seasons that are refused", () => {
+test("a season that shares its folder with another series is refused", () => {
+  const own = "tv/Serie (2001)/Season 02";
+  const cases: [string, "same" | "inside" | "contains" | null][] = [
+    [own, "same"],
+    // Another entry at the folder of this series, or above it.
+    ["tv/Serie (2001)", "inside"],
+    ["tv", "inside"],
+    [`${own}/Other`, "contains"],
+    // By whole folders: these only start with the same letters.
+    [`${own} 2`, null],
+    ["tv/Serie (2001) 2", null],
+    ["tv/Serie", null],
+    ["tv/Serie (2001)/Season 01", null],
+  ];
+  const files = [file(2, "Season 02/e1.mkv")];
+  for (const [other, relation] of cases) {
+    const library = [SERIES, { id: 8, path: `${PREFIX}/${other}` }];
+    const found = seasonUnit(PREFIX, SERIES, library, files, 2);
+    expect([other, refusal(found)]).toEqual([
+      other,
+      relation === null
+        ? null
+        : {
+            code: "folder_of_another",
+            data: { media: "series", relation, folder: own, other },
+          },
+    ]);
+  }
+});
+
+test("the other seasons that are refused", () => {
   const cases: [string, EpisodeFile[], string, string?][] = [
     ["no files", [file(1, "Season 01/e1.mkv")], "no_files"],
     [
@@ -183,8 +249,8 @@ test("the seasons that are refused", () => {
       "/other/tv/Serie",
     ],
   ];
-  for (const [name, files, code, series = SERIES] of cases) {
-    const found = seasonUnit(PREFIX, series, files, 2);
+  for (const [name, files, code, path = SERIES.path] of cases) {
+    const found = alone(files, { ...SERIES, path });
     expect([name, refusal(found)?.code]).toEqual([name, code]);
   }
 });

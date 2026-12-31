@@ -279,7 +279,12 @@ test("every code has its words in both languages", () => {
     season_in_several_folders: { folders: ["tv/A/one", "tv/A/two"] },
     season_in_series_folder: { folder: "tv/A" },
     season_folder_shared: { folder: "tv/A/Season 01" },
-    movie_in_another_folder: { folder: "movies/A/B", other: "movies/A" },
+    folder_of_another: {
+      media: "movie",
+      relation: "inside",
+      folder: "movies/A/B",
+      other: "movies/A",
+    },
     links_without_client: { file: "movies/A/a.mkv" },
     links_without_download: { file: "movies/A/a.srt" },
     torrent_active: { file: "movies/A/a.mkv", state: "stalledUP" },
