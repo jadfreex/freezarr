@@ -174,7 +174,7 @@ sudo chown "$USER": /mnt/archive
 
 ### Accept the key of the library host
 
-Once, to record the host key. Check the fingerprint it shows; the agent starts and ends at once:
+Once, to record the host key. Check the fingerprint it shows; the agent starts and ends at once. If SSH listens on another port than 22, add `-p <port>` here too:
 
 ```bash
 ssh -F /dev/null -i ~/.ssh/id_freezarr -o IdentitiesOnly=yes freezarr@library-host < /dev/null

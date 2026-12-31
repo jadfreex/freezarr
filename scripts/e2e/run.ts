@@ -30,7 +30,14 @@ import { formsOf, said, Web } from "./web";
 const argv = process.argv.slice(2);
 /** With what is installed instead of the code. */
 const packaged = argv.includes("--packaged");
-const world = new World(packaged);
+/** The apps for an installation by hand, and no case. */
+const appsOnly = argv.includes("--apps");
+if (appsOnly && argv.length > 1) {
+  console.error("e2e: --apps takes neither --packaged nor cases");
+  process.exit(2);
+}
+// What gets installed is what was packaged.
+const world = new World(packaged || appsOnly);
 const web = new Web(world);
 
 const SEASON_2 = `tv/${SERIES}/Season 02`;
@@ -678,6 +685,15 @@ async function main(): Promise<number> {
   return failed === 0 ? 0 : 1;
 }
 
+/** `--apps`: leaves everything up until a signal, which is what ends it. */
+async function serveApps(): Promise<never> {
+  const folder = await world.startForInstaller();
+  console.log(`e2e: apps ready\n${folder}\nstop with: kill ${process.pid}`);
+  // A signal handler does not keep the process alive.
+  setInterval(() => {}, 3600_000);
+  return new Promise<never>(() => {});
+}
+
 let stopping = false;
 // Closing the terminal sends SIGHUP, and after it there is nowhere to write: the way out goes on.
 for (const stream of [process.stdout, process.stderr]) {
@@ -694,7 +710,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 
 let status = 1;
 try {
-  status = await main();
+  status = appsOnly ? await serveApps() : await main();
 } catch (error) {
   if (!stopping) console.error(`e2e: ${(error as Error).message}`);
 } finally {

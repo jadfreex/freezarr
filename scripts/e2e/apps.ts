@@ -736,8 +736,8 @@ inhibit_sleep = false
     }
   }
 
-  /** The library behind SSH: the media folder and the release binary, in a container. */
-  private async startSshd() {
+  /** The image of `sshd.Dockerfile`, built if it is not there. */
+  private async sshdImage(): Promise<string> {
     const image =
       "freezarr-sshd:" +
       createHash("sha256")
@@ -757,6 +757,12 @@ inhibit_sleep = false
         import.meta.dir,
       ]);
     }
+    return image;
+  }
+
+  /** The library behind SSH: the media folder and the release binary, in a container. */
+  private async startSshd() {
+    const image = await this.sshdImage();
     const [mine, theirs] = [join(this.dir, "ssh"), join(this.dir, "sshd")];
     mkdirSync(mine, { mode: 0o700 });
     mkdirSync(theirs);
@@ -802,6 +808,47 @@ inhibit_sleep = false
     );
   }
 
+  /**
+   * The HTTPS proxy, with a CA of its own. `upstream` is who it asks in the network of the test;
+   * with `null` it is on the network of here, before the web run from the code.
+   */
+  private async startCaddy(upstream: string | null) {
+    const caddyfile = join(this.dir, "Caddyfile");
+    writeFileSync(
+      caddyfile,
+      `{
+  admin off
+  auto_https disable_redirects
+  skip_install_trust
+}
+https://localhost:${this.ports.caddy} {
+  ${upstream === null ? "bind 127.0.0.1" : ""}
+  tls internal
+  reverse_proxy ${upstream ?? `127.0.0.1:${this.ports.web}`}
+}
+`,
+    );
+    const network =
+      upstream === null
+        ? ["--network", "host"]
+        : ["--network", this.id, "-p", `127.0.0.1:${this.ports.caddy}:${this.ports.caddy}`];
+    await this.container(
+      "caddy",
+      [...network, "-v", `${caddyfile}:/etc/caddy/Caddyfile:ro,z`],
+      IMAGES.caddy,
+    );
+    if (upstream === null) return;
+    await until("Caddy to make its CA", async () => {
+      await this.run([
+        "docker",
+        "cp",
+        `${this.name("caddy")}:/data/caddy/pki/authorities/local/root.crt`,
+        this.rootCertificate(),
+      ]);
+      return true;
+    });
+  }
+
   private async startWebAndWorker() {
     const token = secret();
     const session = secret();
@@ -835,40 +882,9 @@ inhibit_sleep = false
     if (this.packaged) this.writeCompose();
     await this.startWeb();
 
-    const caddyfile = join(this.dir, "Caddyfile");
-    writeFileSync(
-      caddyfile,
-      `{
-  admin off
-  auto_https disable_redirects
-  skip_install_trust
-}
-https://localhost:${this.ports.caddy} {
-  ${this.packaged ? "" : "bind 127.0.0.1"}
-  tls internal
-  reverse_proxy ${this.packaged ? "web:8080" : `127.0.0.1:${this.ports.web}`}
-}
-`,
-    );
     // Packaged, it reaches the web by the network they share, as in an installation.
-    const network = this.packaged
-      ? ["--network", this.id, "-p", `127.0.0.1:${this.ports.caddy}:${this.ports.caddy}`]
-      : ["--network", "host"];
-    await this.container(
-      "caddy",
-      [...network, "-v", `${caddyfile}:/etc/caddy/Caddyfile:ro,z`],
-      IMAGES.caddy,
-    );
+    await this.startCaddy(this.packaged ? "web:8080" : null);
     if (this.packaged) {
-      await until("Caddy to make its CA", async () => {
-        await this.run([
-          "docker",
-          "cp",
-          `${this.name("caddy")}:/data/caddy/pki/authorities/local/root.crt`,
-          this.rootCertificate(),
-        ]);
-        return true;
-      });
       await this.webAnswers();
       await this.startSshd();
     }
@@ -942,9 +958,9 @@ https://localhost:${this.ports.caddy} {
     this.secrets.push(...(JSON.parse(sessions) as string[]));
   }
 
-  async start() {
+  private async prepare(images: string[]) {
     this.dir = mkdtempSync(`/var/tmp/${LABEL}.`);
-    for (const image of Object.values(IMAGES)) {
+    for (const image of images) {
       try {
         await this.run(["docker", "image", "inspect", image]);
       } catch {
@@ -960,18 +976,118 @@ https://localhost:${this.ports.caddy} {
     if (this.packaged) {
       await this.run(["docker", "build", "-t", WEB_IMAGE, join(ROOT, "web")]);
     }
+  }
+
+  /** The four apps with their titles. */
+  private async setUpApps() {
     await this.files();
-    await this.playwright();
     await this.startApps();
     await this.setUpQbittorrent();
     await this.setUpJellyfin();
     await this.setUpArr();
     await this.subtitles();
-    await this.startWebAndWorker();
-    await until("jellyfin to list the files", async () => {
+  }
+
+  private jellyfinListsTheFiles() {
+    return until("jellyfin to list the files", async () => {
       const items = await this.items();
       return items.size === 8;
     }, 300);
+  }
+
+  async start() {
+    await this.prepare(Object.values(IMAGES));
+    await this.playwright();
+    await this.setUpApps();
+    await this.startWebAndWorker();
+    await this.jellyfinListsTheFiles();
+  }
+
+  /**
+   * `--apps`: what docs/install.md takes for granted, and nothing of what it installs.
+   * Gives the folder with all that whoever installs receives.
+   */
+  async startForInstaller(): Promise<string> {
+    const { playwright: _, ...images } = IMAGES;
+    await this.prepare(Object.values(images));
+    await this.setUpApps();
+    await this.jellyfinListsTheFiles();
+    const fingerprint = await this.startLibraryHost();
+    this.ports.caddy = this.free();
+    // The alias of deploy/compose.example.yml. Until the web is installed it answers 502.
+    await this.startCaddy("freezarr:8080");
+    await until("the proxy to answer", async () =>
+      (await fetch(`${this.webUrl()}/healthz`, this.tls())).status === 502,
+    );
+    // Once everything is in place: the agent writes there by the group.
+    for (const folder of this.folders(this.media())) chmodSync(folder, 0o2775);
+    return this.handOver(fingerprint);
+  }
+
+  /** The library host of `--apps`: `sshd` with the media folder. Gives the print of its key. */
+  private async startLibraryHost(): Promise<string> {
+    const image = await this.sshdImage();
+    const keys = join(this.dir, "library");
+    mkdirSync(keys);
+    const key = join(keys, "host_key");
+    await this.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "library", "-f", key]);
+    cpSync(join(import.meta.dir, "library-serve.sh"), join(keys, "serve.sh"));
+    this.ports.ssh = this.free();
+    await this.container(
+      "library",
+      [
+        "--init",
+        "--network",
+        this.id,
+        "-p",
+        `127.0.0.1:${this.ports.ssh}:22`,
+        "-v",
+        `${keys}:/keys:ro,z`,
+        "-v",
+        `${this.media()}:/srv/media:z`,
+      ],
+      image,
+      ["sh", "/keys/serve.sh", String(uid), String(gid)],
+    );
+    await until("sshd to answer", () =>
+      this.run(["ssh-keyscan", "-p", String(this.ports.ssh), "127.0.0.1"]).then(
+        (said) => said.includes("ssh-ed25519"),
+      ),
+    );
+    return (await this.run(["ssh-keygen", "-l", "-f", `${key}.pub`])).trim();
+  }
+
+  private handOver(fingerprint: string): string {
+    const folder = join(this.dir, "installer");
+    mkdirSync(join(folder, "disk"), { recursive: true });
+    for (const name of ["docs", "deploy"]) {
+      cpSync(join(ROOT, name), join(folder, name), { recursive: true });
+    }
+    cpSync(this.binary, join(folder, "freezarr-worker"));
+    cpSync(this.rootCertificate(), join(folder, "ca.crt"));
+    const app = (name: string, port: number) => `http://${this.name(name)}:${port}`;
+    writeFileSync(
+      join(folder, "site.txt"),
+      `Docker network: ${this.id}
+PUBLIC_URL: ${this.webUrl()}
+Sonarr URL: ${app("sonarr", 8989)}
+Sonarr API key: ${this.keys.sonarr}
+Radarr URL: ${app("radarr", 7878)}
+Radarr API key: ${this.keys.radarr}
+Jellyfin URL: ${app("jellyfin", 8096)}
+Jellyfin API key: ${this.jellyfinKey}
+qBittorrent URL: ${app("qbittorrent", this.ports.qb)}
+qBittorrent API key: ${this.qbKey}
+LIBRARY_PREFIX: /data/media
+Library host container: ${this.name("library")}
+Library host SSH address: 127.0.0.1
+Library host SSH port: ${this.ports.ssh}
+Library host SSH key: ${fingerprint}
+Archive disk folder: ${join(folder, "disk")}
+`,
+      { mode: 0o600 },
+    );
+    return folder;
   }
 
   /** Removes what was made, and only that. */
@@ -1067,6 +1183,12 @@ https://localhost:${this.ports.caddy} {
       file: new Blob([torrent]),
       hash: createHash("sha1").update(info).digest("hex"),
     };
+  }
+
+  /** A folder and every folder under it. */
+  private folders(folder: string): string[] {
+    const inside = readdirSync(folder, { withFileTypes: true }).filter((e) => e.isDirectory());
+    return [folder, ...inside.flatMap((e) => this.folders(join(folder, e.name)))];
   }
 
   /** Every file under a folder, relative to it. */
