@@ -392,6 +392,11 @@ describe("a job waits, says why, and goes on by itself", () => {
     expect(home.db.query("SELECT protocol FROM worker").get()).toEqual({
       protocol: 2,
     });
+    // An older one.
+    expect((await poll(0)).status).toBe(426);
+    expect(home.logs).toContain(
+      "freezarr: the worker speaks protocol 0 and this web 1: update the worker",
+    );
   });
 });
 
