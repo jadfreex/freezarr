@@ -275,8 +275,8 @@ export function retryJob({ db, clock }: Context, id: number): Outcome {
 /**
  * A copy that cannot be deleted because the deletion of its original started, and something is
  * missing: the discard, or the restore that found it gone again, is given up and the files are
- * brought back, after which the copy may go. A `released` copy that came back does not need it:
- * what is missing does not keep it.
+ * brought back, after which the copy may go. A restore of `released` copies only does not need
+ * it: what is missing does not keep them.
  */
 export function bringBack(ctx: Context, id: number): Promise<Outcome> {
   const { db } = ctx;
@@ -287,14 +287,15 @@ export function bringBack(ctx: Context, id: number): Promise<Outcome> {
     if (job.kind === "archive" || job.state !== "failed") {
       return refused(coded("not_failed", {}));
     }
-    const copies = copiesOf(
-      ctx,
-      units,
-      (copy) =>
-        copy.release_started &&
-        (job.kind === "discard" || copy.status === "verified"),
-    );
+    const copies = copiesOf(ctx, units, (copy) => copy.release_started);
     if (!Array.isArray(copies)) return refused(copies);
+    if (
+      job.kind === "restore" &&
+      copies.every((copy) => copy.status === "released")
+    ) {
+      const { unit } = copies[0] as Manifest;
+      return refused(coded("not_archived", { unit }));
+    }
     const known = await restorable(ctx, copies);
     if ("refused" in known) return refused(known.refused);
     return db.transaction((): Outcome => {

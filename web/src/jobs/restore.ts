@@ -13,6 +13,7 @@ import { appFiles, need } from "./release";
 import {
   copyOf,
   current,
+  deletionAsked,
   failJob,
   filesOf,
   type Job,
@@ -275,22 +276,23 @@ export async function askDelete(ctx: Context, job: Job): Promise<void> {
 
   const files = filesOf(db, job.id);
   // Before asking: a copy with the deletion of its original started may have the only one
-  // of what the library lacks. Once a deletion of the copy was asked for, the worker says: a cut
-  // one may have taken the file from the disk already.
-  if (sent.length === 0) {
-    const missing = copies
-      .filter((copy) => copy.status === "verified" && copy.release_started)
-      .flatMap(({ unit, files: recorded }) =>
-        recorded
-          .filter(
-            (r) => !files.some((f) => f.unit === unit && f.path === r.path),
-          )
-          .map((r) => `${unit}/${r.path}`),
-      );
-    if (missing.length > 0) {
-      const why = coded("only_copy", { files: missing });
-      return failJob(db, job, why, clock.now());
-    }
+  // of what the library lacks. Once a deletion of the unit was asked for, by this job or an
+  // earlier one, the worker says: a cut one may have taken the file from the disk already.
+  const missing = copies
+    .filter(
+      (copy) =>
+        copy.status === "verified" &&
+        copy.release_started &&
+        !deletionAsked(db, copy.unit),
+    )
+    .flatMap(({ unit, files: recorded }) =>
+      recorded
+        .filter((r) => !files.some((f) => f.unit === unit && f.path === r.path))
+        .map((r) => `${unit}/${r.path}`),
+    );
+  if (missing.length > 0) {
+    const why = coded("only_copy", { files: missing });
+    return failJob(db, job, why, clock.now());
   }
 
   const videos = await appVideos(ctx, job.media, job.appId as number);

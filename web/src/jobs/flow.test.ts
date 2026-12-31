@@ -642,6 +642,95 @@ describe("discarding", () => {
     expect(home.world.disk.size).toBe(0);
   });
 
+  /** As after a `clean-source` by hand that did not end, with the originals still there. */
+  async function halfReleased() {
+    await givenUp(home.world.addMovie().id);
+    home.world.disk.get(MOVIE)!.manifest.release_started = true;
+    await readDisk();
+  }
+
+  /** A job whose deletion of the copy failed, and that was given up. */
+  async function cutAndGivenUp(kind: "discard" | "restore", unit = MOVIE) {
+    const id = await home.ofUnits(kind, unit);
+    home.worker.fails.set("delete_archive", { code: "io", retryable: false });
+    await home.confirm(id);
+    await home.until(id, "failed");
+    await home.ask(`/jobs/${id}/cancel`);
+  }
+
+  test.each(["discard", "restore"] as const)(
+    "after the deletion of a %s that was given up, the worker says what may go",
+    async (kind) => {
+      await halfReleased();
+      await cutAndGivenUp(kind);
+      // It was cut after taking the subtitle from the disk, and the library loses it too.
+      home.world.disk.get(MOVIE)!.files.delete("Invented Movie (2003).es.srt");
+      home.world.library.delete(WORDS);
+      const id = await home.ofUnits("discard", MOVIE);
+      await home.until(id, "awaiting_confirmation");
+      expect(confirmation(id).missing).toEqual([WORDS]);
+      await home.finish(id);
+      expect(home.world.disk.size).toBe(0);
+    },
+  );
+
+  test("after an earlier deletion, what only the disk has is refused and comes back", async () => {
+    await halfReleased();
+    await cutAndGivenUp("discard");
+    home.world.library.delete(WORDS);
+    const id = await home.ofUnits("discard", MOVIE);
+    await home.confirm(id);
+    await home.until(id, "failed");
+    expect(home.job(id).error).toMatchObject({
+      code: "worker_failed",
+      data: { error: "changed" },
+    });
+    expect(home.world.disk.get(MOVIE)!.files.size).toBe(2);
+
+    await home.finish(await home.ask(`/jobs/${id}/bring-back`));
+    expect(home.world.under(MOVIE)).toHaveLength(2);
+    expect(home.world.disk.size).toBe(0);
+  });
+
+  test("the cleanup of a cancelled archive is no deletion of the copy", async () => {
+    const movie = home.world.addMovie();
+    const archive = await home.archiveMovie(movie.id);
+    await home.until(archive, "copying");
+    await home.runner.cycle();
+    await home.worker.poll();
+    await home.ask(`/jobs/${archive}/cancel`);
+    await home.worker.step();
+    expect(deletionsAsked()).toHaveLength(1);
+    await givenUp(movie.id);
+    home.world.disk.get(MOVIE)!.manifest.release_started = true;
+    home.world.library.delete(WORDS);
+    await readDisk();
+    const id = await home.ofUnits("discard", MOVIE);
+    await home.until(id, "failed");
+    expect(home.job(id).error?.code).toBe("only_copy");
+  });
+
+  test("a deletion of one unit says nothing of another", async () => {
+    const second = `${SHOW}/Season 02`;
+    const series = home.world.addSeries();
+    const archive = await home.archiveSeasons(series.id, 1, 2);
+    await home.until(archive, "awaiting_confirmation");
+    await home.ask(`/jobs/${archive}/cancel`);
+    for (const unit of [SEASON, second]) {
+      home.world.disk.get(unit)!.manifest.release_started = true;
+    }
+    await readDisk();
+    await cutAndGivenUp("discard", SEASON);
+    home.world.library.delete(`${SEASON}/S01E01.es.srt`);
+    home.world.library.delete(`${second}/S02E01.es.srt`);
+    const id = await home.ofUnits("discard", SEASON, second);
+    await home.until(id, "failed");
+    expect(home.job(id).error).toEqual({
+      code: "only_copy",
+      data: { files: [`${second}/S02E01.es.srt`] },
+    });
+  });
+
   test("tells of an unreadable manifest", async () => {
     const movie = home.world.addMovie();
     await givenUp(movie.id);
@@ -773,6 +862,29 @@ test("a subtitle that goes away once the restore was confirmed can be brought ba
 
   await home.finish(await home.ask(`/jobs/${restore}/bring-back`));
   expect(home.world.under(MOVIE)).toHaveLength(2);
+  expect(home.world.disk.size).toBe(0);
+});
+
+test("a restore of a released season and of one half released can bring back", async () => {
+  const second = `${SHOW}/Season 02`;
+  const words = `${second}/S02E01.es.srt`;
+  const series = home.world.addSeries();
+  await home.finish(await home.archiveSeasons(series.id, 1, 2));
+  // As after a `clean-source` by hand that did not end, of the second one.
+  home.world.disk.get(second)!.manifest.status = "verified";
+  await readDisk();
+  const restore = await home.ofUnits("restore", SEASON, second);
+  await home.until(restore, "checking_library");
+  home.world.library.delete(words);
+  await home.until(restore, "failed");
+  expect(home.job(restore).error).toEqual({
+    code: "only_copy",
+    data: { files: [words] },
+  });
+
+  await home.finish(await home.ask(`/jobs/${restore}/bring-back`));
+  expect(home.world.under(SEASON)).toHaveLength(3);
+  expect(home.world.under(second)).toHaveLength(3);
   expect(home.world.disk.size).toBe(0);
 });
 

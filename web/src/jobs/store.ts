@@ -240,6 +240,22 @@ export function openTasks(db: Database): TaskRow[] {
     .map(toTask);
 }
 
+/**
+ * Whether a discard or a restore, of any time, asked the worker to delete the copy of the unit.
+ * What an archive that was cancelled asks for only removes temporaries.
+ */
+export function deletionAsked(db: Database, unit: string): boolean {
+  const found = db
+    .query(
+      `SELECT 1 FROM tasks t JOIN jobs j ON j.id = t.job_id
+         JOIN json_each(t.payload, '$.units') u
+       WHERE t.kind = 'delete_archive' AND j.kind IN ('discard', 'restore')
+         AND json_extract(u.value, '$.unit') = ? LIMIT 1`,
+    )
+    .get(unit);
+  return found !== null;
+}
+
 export function addTask(db: Database, task: NewTask, now: number): void {
   db.query(
     `INSERT INTO tasks (job_id, kind, payload, created_at, updated_at)
