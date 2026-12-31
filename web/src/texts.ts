@@ -1,7 +1,7 @@
-// Every text that the interface shows, in its two languages. Both have the same type, so a text
-// that is missing in one of them does not type check.
+// Every text that the interface and the notices show, in its two languages. Both have the same
+// type, so a text that is missing in one of them does not type check.
 
-import type { Code, Coded, Codes, WaitReason } from "./codes";
+import type { AppName, Code, Coded, Codes, JobKind, WaitReason } from "./codes";
 import type { JobState } from "./db";
 import type { Format } from "./format";
 import type { ErrorCode } from "./generated/ErrorCode";
@@ -30,12 +30,27 @@ export interface Texts {
   errors: Record<ErrorCode, string>;
   /** Texts with data are functions, so that each language orders its sentence. */
   codes: { [C in Code]: (data: Codes[C], format: Format) => string };
+  /** What Telegram says. `title` is what `titled` returns. */
+  notices: {
+    titled(title: string, seasons: number[], format: Format): string;
+    confirm: Record<JobKind, (title: string) => string>;
+    done: Record<JobKind, (title: string) => string>;
+    failed: Record<JobKind, (title: string) => string>;
+  };
 }
 
 /** Each language is named in itself. */
 export const languageNames: Record<Language, string> = {
   en: "English",
   es: "Español",
+};
+
+const apps: Record<AppName, string> = {
+  sonarr: "Sonarr",
+  radarr: "Radarr",
+  jellyfin: "Jellyfin",
+  qbittorrent: "qBittorrent",
+  telegram: "Telegram",
 };
 
 const errorsEn: Texts["errors"] = {
@@ -111,6 +126,78 @@ const en: Texts = {
   codes: {
     note: ({ text }) => text,
     worker_failed: ({ error }) => errorsEn[error],
+
+    app_unreachable: ({ app }) => `${apps[app]} cannot be reached.`,
+    app_timeout: ({ app }) => `${apps[app]} did not answer in time.`,
+    app_unauthorized: ({ app, status }) =>
+      app === "qbittorrent" && status === 401
+        ? "qBittorrent refused the request (401). It may not accept the name or the port " +
+          "of QBITTORRENT_URL (Host header validation), or it may be the API key."
+        : `${apps[app]} refused the key (${status}).`,
+    app_not_found: ({ app }) => `${apps[app]} has no such thing (404).`,
+    app_failed: ({ app, status }) =>
+      `${apps[app]} answered with an error (${status}).`,
+    app_bad_answer: ({ app }) =>
+      `${apps[app]} answered something that freezarr does not understand.`,
+    command_failed: ({ app, command }) =>
+      `${apps[app]} could not finish the command ${command}.`,
+    command_timeout: ({ app, command }) =>
+      `${apps[app]} did not finish the command ${command} in 5 minutes.`,
+
+    path_outside_library: ({ path }) =>
+      `${path} is not inside the media folder (LIBRARY_PREFIX).`,
+    no_files: () => "There are no files to archive.",
+    season_in_several_folders: ({ folders }, format) =>
+      `The files of this season are in more than one folder: ${format.list(folders)}.`,
+    season_in_series_folder: ({ folder }) =>
+      `The files of this season are loose in the folder of the series, ${folder}.`,
+    season_folder_shared: ({ folder }) =>
+      `The folder ${folder} also has files of another season.`,
+    movie_in_another_folder: ({ folder, other }) =>
+      `The folder ${folder} is inside the folder of another movie, ${other}.`,
+
+    links_without_client: ({ file }) =>
+      `${file} has more than one hard link, so something else still uses it. Without ` +
+      "qBittorrent configured, freezarr waits until it has only one.",
+    links_without_download: ({ file }) =>
+      `${file} has more than one hard link, and the history does not say which torrent ` +
+      "it came from. freezarr waits until it has only one.",
+    torrent_active: ({ file, state }) =>
+      `The torrent of ${file} is not stopped (${state}).`,
+    torrent_in_client: ({ bytes }, format) =>
+      `The torrent is still in the client: deleting does not free ${format.size(bytes)} ` +
+      "until it is removed there.",
+    link_left: ({ bytes }, format) =>
+      "Another link is left on the disk, probably among the downloads: deleting does " +
+      `not free ${format.size(bytes)} until it is removed.`,
+
+    jellyfin_not_updated: () =>
+      "Jellyfin has not shown the change yet. It will after its next library scan.",
+  },
+  notices: {
+    titled: (title, seasons, format) =>
+      seasons.length === 0
+        ? `“${title}”`
+        : `“${title}”, ${seasons.length === 1 ? "season" : "seasons"} ` +
+          format.list(seasons.map((season) => format.number(season))),
+    confirm: {
+      archive: (title) =>
+        `${title}: the copy is verified. Confirm that the original can be deleted.`,
+      restore: (title) =>
+        `${title} is back in the library. Confirm that the copy can be deleted.`,
+      discard: (title) =>
+        `${title}: confirm that the copy on the disk can be deleted.`,
+    },
+    done: {
+      archive: (title) => `${title} is archived.`,
+      restore: (title) => `${title} is restored.`,
+      discard: (title) => `${title}: the copy was discarded.`,
+    },
+    failed: {
+      archive: (title) => `${title}: archiving failed.`,
+      restore: (title) => `${title}: restoring failed.`,
+      discard: (title) => `${title}: discarding the copy failed.`,
+    },
   },
 };
 
@@ -160,6 +247,78 @@ const es: Texts = {
   codes: {
     note: ({ text }) => text,
     worker_failed: ({ error }) => errorsEs[error],
+
+    app_unreachable: ({ app }) => `No se llega a ${apps[app]}.`,
+    app_timeout: ({ app }) => `${apps[app]} no respondió a tiempo.`,
+    app_unauthorized: ({ app, status }) =>
+      app === "qbittorrent" && status === 401
+        ? "qBittorrent rechazó la petición (401). Puede que no acepte el nombre o el " +
+          "puerto de QBITTORRENT_URL (Host header validation), o que sea la llave."
+        : `${apps[app]} rechazó la llave (${status}).`,
+    app_not_found: ({ app }) => `${apps[app]} no tiene eso (404).`,
+    app_failed: ({ app, status }) =>
+      `${apps[app]} respondió con un error (${status}).`,
+    app_bad_answer: ({ app }) =>
+      `${apps[app]} respondió algo que freezarr no entiende.`,
+    command_failed: ({ app, command }) =>
+      `${apps[app]} no pudo terminar la orden ${command}.`,
+    command_timeout: ({ app, command }) =>
+      `${apps[app]} no terminó la orden ${command} en 5 minutos.`,
+
+    path_outside_library: ({ path }) =>
+      `${path} no está dentro de la carpeta de medios (LIBRARY_PREFIX).`,
+    no_files: () => "No hay archivos que archivar.",
+    season_in_several_folders: ({ folders }, format) =>
+      `Los archivos de esta temporada están en más de una carpeta: ${format.list(folders)}.`,
+    season_in_series_folder: ({ folder }) =>
+      `Los archivos de esta temporada están sueltos en la carpeta de la serie, ${folder}.`,
+    season_folder_shared: ({ folder }) =>
+      `La carpeta ${folder} tiene además archivos de otra temporada.`,
+    movie_in_another_folder: ({ folder, other }) =>
+      `La carpeta ${folder} está dentro de la carpeta de otra película, ${other}.`,
+
+    links_without_client: ({ file }) =>
+      `${file} tiene más de un enlace, así que algo más lo sigue usando. Sin qBittorrent ` +
+      "configurado, freezarr espera a que solo tenga uno.",
+    links_without_download: ({ file }) =>
+      `${file} tiene más de un enlace y el historial no dice de qué torrent vino. ` +
+      "freezarr espera a que solo tenga uno.",
+    torrent_active: ({ file, state }) =>
+      `El torrent de ${file} no está parado (${state}).`,
+    torrent_in_client: ({ bytes }, format) =>
+      `El torrent sigue en el cliente: borrar no libera ${format.size(bytes)} hasta ` +
+      "quitarlo de ahí.",
+    link_left: ({ bytes }, format) =>
+      "Queda otro enlace en el disco, seguramente en descargas: borrar no libera " +
+      `${format.size(bytes)} hasta quitarlo.`,
+
+    jellyfin_not_updated: () =>
+      "Jellyfin todavía no muestra el cambio. Lo hará en su próximo escaneo de la biblioteca.",
+  },
+  notices: {
+    titled: (title, seasons, format) =>
+      seasons.length === 0
+        ? `«${title}»`
+        : `«${title}», ${seasons.length === 1 ? "temporada" : "temporadas"} ` +
+          format.list(seasons.map((season) => format.number(season))),
+    confirm: {
+      archive: (title) =>
+        `${title}: la copia está verificada. Confirma que se puede borrar el original.`,
+      restore: (title) =>
+        `${title} ya está en la biblioteca. Confirma que se puede borrar la copia.`,
+      discard: (title) =>
+        `${title}: confirma que se puede borrar la copia del disco.`,
+    },
+    done: {
+      archive: (title) => `${title}: archivado.`,
+      restore: (title) => `${title}: de vuelta en la biblioteca.`,
+      discard: (title) => `${title}: copia descartada.`,
+    },
+    failed: {
+      archive: (title) => `${title}: no se pudo archivar.`,
+      restore: (title) => `${title}: no se pudo desarchivar.`,
+      discard: (title) => `${title}: no se pudo descartar la copia.`,
+    },
   },
 };
 

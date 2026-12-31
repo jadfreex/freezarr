@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { type Coded, coded, detailOf } from "./codes";
+import { type Code, type Coded, coded, type Codes, detailOf } from "./codes";
 import { loadConfig } from "./config";
 import { openDatabase } from "./db";
 import { addEvent, eventsOf } from "./events";
@@ -259,6 +259,59 @@ test("dates and numbers follow the language and TZ", () => {
     "a and b",
     "a y b",
   ]);
+});
+
+test("every code has its words in both languages", () => {
+  // One of each: a code that is missing here does not type check.
+  const samples: { [C in Code]: Codes[C] } = {
+    note: { text: "written before" },
+    worker_failed: { error: "io", detail: null },
+    app_unreachable: { app: "sonarr" },
+    app_timeout: { app: "radarr" },
+    app_unauthorized: { app: "jellyfin", status: 401 },
+    app_not_found: { app: "sonarr", detail: null },
+    app_failed: { app: "telegram", status: 500, detail: null },
+    app_bad_answer: { app: "qbittorrent", detail: null },
+    command_failed: { app: "sonarr", command: "RescanSeries", detail: null },
+    command_timeout: { app: "radarr", command: "RescanMovie" },
+    path_outside_library: { path: "/elsewhere/file" },
+    no_files: {},
+    season_in_several_folders: { folders: ["tv/A/one", "tv/A/two"] },
+    season_in_series_folder: { folder: "tv/A" },
+    season_folder_shared: { folder: "tv/A/Season 01" },
+    movie_in_another_folder: { folder: "movies/A/B", other: "movies/A" },
+    links_without_client: { file: "movies/A/a.mkv" },
+    links_without_download: { file: "movies/A/a.srt" },
+    torrent_active: { file: "movies/A/a.mkv", state: "stalledUP" },
+    torrent_in_client: { bytes: 1_500_000_000 },
+    link_left: { bytes: 1_500_000_000 },
+    jellyfin_not_updated: { detail: null },
+  };
+  for (const [code, data] of Object.entries(samples)) {
+    const event = { code, data } as Coded;
+    const [en, es] = (["en", "es"] as const).map((language) =>
+      phrase(language, formatter(language, "UTC"), event),
+    );
+    for (const said of [en, es]) {
+      expect([code, said]).not.toEqual([code, code]);
+      expect(said).not.toMatch(/undefined|null|NaN|\[object/);
+    }
+    // Only what was typed by hand reads the same.
+    if (code !== "note") expect([code, en]).not.toEqual([code, es]);
+  }
+  // A size follows the language too.
+  const size = coded("link_left", { bytes: 1_500_000_000 });
+  expect(phrase("en", formatter("en", "UTC"), size)).toContain("1.5");
+  expect(phrase("es", formatter("es", "UTC"), size)).toContain("1,5");
+  // For qBittorrent a 401 may be the address, and the words say so.
+  const refused = coded("app_unauthorized", {
+    app: "qbittorrent",
+    status: 401,
+  });
+  for (const language of ["en", "es"] as const) {
+    const said = phrase(language, formatter(language, "UTC"), refused);
+    expect(said).toContain("Host header validation");
+  }
 });
 
 test("both languages have the same texts, and none is empty", () => {
