@@ -144,7 +144,6 @@ export function layout(
     </html>`;
 }
 
-/** A page that only says what went wrong, with the way back. */
 /** The technical words of a code, in their own language, under the translated ones. */
 export function detailUnder(why: Coded): Html | false {
   const detail = detailOf(why);
@@ -153,6 +152,7 @@ export function detailUnder(why: Coded): Html | false {
   );
 }
 
+/** A page that only says what went wrong, with the way back. */
 export const problemPage = (
   view: View,
   title: string,

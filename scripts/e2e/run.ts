@@ -479,8 +479,8 @@ async function captureCopyingAndPaused() {
     await capture([jobView("job-copying", id, ".state-copying", ".speed", ".eta")]);
     // The pause starts when the worker gets to the next file.
     writeFileSync(world.busy(), "");
-    await until("the pause", () => shows('<small lang="en">'), 240);
-    await capture([jobView("job-paused", id, "p.wait small")]);
+    await until("the pause", () => shows("the computer of the disk is busy"), 240);
+    await capture([jobView("job-paused", id, "p.wait .detail")]);
     await web.cancel(id);
   } finally {
     rmSync(world.busy(), { force: true });

@@ -42,7 +42,7 @@ function waiting(view: View, job: Job): Html | false {
 function paused(view: View, why: string): Html {
   return html`<p class="wait">
     <strong>${view.texts.paused}</strong>
-    <small lang="en">${why}</small>
+    <span class="detail" lang="en">${why}</span>
   </p>`;
 }
 
@@ -69,7 +69,7 @@ function moving(
     ${progress.busy !== null && paused(view, progress.busy)}
     ${
       total > 0 &&
-      html`<p>
+      html`<p class="figures">
         <progress
           max="${total}"
           value="${done}"

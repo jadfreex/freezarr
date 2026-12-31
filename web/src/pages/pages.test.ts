@@ -483,7 +483,10 @@ describe("the pages of a house", () => {
     for (const path of [`/jobs/${id}`, "/jobs"]) {
       const page = await text(path);
       expect(page).toContain("Paused: the computer of the disk is busy");
-      expect(page).toContain("backup.service is activating");
+      // Under the sentence, as every technical detail.
+      expect(page).toMatch(
+        /<span class="detail" lang="en">backup.service is activating<\/span>/,
+      );
       expect(page).not.toContain("MB/s");
       expect(page).not.toContain(" left<");
     }
@@ -795,8 +798,43 @@ describe("the pages of a house", () => {
       const restore = await home.ask(`/jobs/${id}/bring-back`);
       expect(home.job(restore).kind).toBe("restore");
       expect(home.job(id).state).toBe("cancelled");
+      // Pressed again, or from an old page: it says what happens.
+      for (const [language, said] of [
+        ["en", "does not offer to bring back what is missing"],
+        ["es", "no ofrece devolver lo que falta"],
+      ] as const) {
+        await speak(language);
+        const again = await home.post(`/jobs/${id}/bring-back`);
+        expect(again.status).toBe(409);
+        expect(again.text).toContain(said);
+      }
     });
   }
+
+  /** No button, and the request is refused. */
+  async function refused(id: number) {
+    expect(await text(`/jobs/${id}`)).not.toContain("/bring-back");
+    expect((await home.post(`/jobs/${id}/bring-back`)).status).toBe(409);
+  }
+
+  const onlyCopy = coded("only_copy", { files: ["a.srt"] });
+
+  test("bring back is for a job that is failed, not only one with that error", async () => {
+    const id = await failed("discard", "verified", onlyCopy);
+    home.db.query("UPDATE jobs SET state = 'cancelled' WHERE id = ?").run(id);
+    await refused(id);
+  });
+
+  test("bring back waits for a deletion of originals to finish", async () => {
+    const id = await failed("discard", "verified", onlyCopy);
+    // The archive of the same unit, cut while it was deleting the originals.
+    home.db
+      .query(
+        "UPDATE jobs SET state = 'failed', release_started_at = 1 WHERE kind = 'archive'",
+      )
+      .run();
+    await refused(id);
+  });
 
   for (const [name, copy, why] of [
     [

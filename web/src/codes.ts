@@ -70,6 +70,7 @@ export interface Codes {
   confirmation_changed: Record<never, never>;
   too_late: Record<never, never>;
   not_failed: Record<never, never>;
+  no_bring_back: Record<never, never>;
   title_missing: { media: "movie" | "series" };
   folder_moved: { library: string; copy: string };
   other_videos: { files: string[] };

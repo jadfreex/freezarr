@@ -375,6 +375,9 @@ const en: Texts = {
       "This job can no longer be cancelled: deleting has started, or it is over. A job " +
       "that failed can be retried.",
     not_failed: () => "Only a job that failed can be retried.",
+    no_bring_back: () =>
+      "This job does not offer to bring back what is missing: it may have been asked " +
+      "already, or the job changed since the page was shown.",
     title_missing: ({ media }) =>
       media === "movie"
         ? "The movie is not in Radarr. Add it first, without searching for downloads."
@@ -673,6 +676,9 @@ const es: Texts = {
       "Este pedido ya no se puede cancelar: el borrado empezó, o ya terminó. Si falló, " +
       "se puede reintentar.",
     not_failed: () => "Solo se puede reintentar un pedido que ha fallado.",
+    no_bring_back: () =>
+      "Este pedido no ofrece devolver lo que falta: puede que ya se haya pedido, " +
+      "o que el pedido haya cambiado desde que se mostró la página.",
     title_missing: ({ media }) =>
       media === "movie"
         ? "La película no está en Radarr. Agrégala primero, sin buscar descargas."

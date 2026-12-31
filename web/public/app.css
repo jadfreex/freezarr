@@ -222,10 +222,15 @@ progress {
   height: 0.75rem;
 }
 
-.speed,
-.eta {
-  display: inline-block;
-  margin-left: 0.5rem;
+/* A figure that goes to the next line starts at its edge. */
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.75rem;
+}
+
+.figures progress {
+  flex-basis: 100%;
 }
 
 dl {

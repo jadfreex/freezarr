@@ -478,6 +478,22 @@ test("a unit is not archived twice, nor in two jobs", async () => {
   expect(home.db.query("SELECT count(*) AS n FROM jobs").get()).toEqual({
     n: 1,
   });
+  // Nor brought back twice, even with the very same form.
+  home.world.library.delete(VIDEO);
+  home.world.rescan("radarr", movie.id);
+  await home.post("/archived/read");
+  await home.tick();
+  const restore: [string, string][] = [
+    ["kind", "restore"],
+    ["unit", MOVIE],
+  ];
+  await home.ask("/jobs", restore);
+  const second = await home.post("/jobs", restore);
+  expect(second.status).toBe(409);
+  expect(second.text).toContain(MOVIE);
+  expect(home.db.query("SELECT count(*) AS n FROM jobs").get()).toEqual({
+    n: 2,
+  });
 });
 
 test("a form that asks for nothing is refused", async () => {

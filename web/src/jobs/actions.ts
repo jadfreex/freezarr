@@ -294,7 +294,7 @@ export function toBringBack(db: Database, job: Job): Manifest[] | Coded {
     error?.code === "only_copy" ||
     (error?.code === "worker_failed" && error.data.error === "changed");
   if (job.kind === "archive" || job.state !== "failed" || !missing) {
-    return coded("not_failed", {});
+    return coded("no_bring_back", {});
   }
   const units = unitsOf(db, job.id).map(({ unit }) => unit);
   const copies = copiesOf({ db }, units, (copy) => copy.release_started);
@@ -334,7 +334,7 @@ export function bringBack(ctx: Context, id: number): Promise<Outcome> {
     return db.transaction((): Outcome => {
       const now = jobById(db, id) as Job;
       if (!Array.isArray(toBringBack(db, now)) || !giveUp(ctx, now)) {
-        return refused(coded("not_failed", {}));
+        return refused(coded("no_bring_back", {}));
       }
       return create(ctx, jobOf("restore", copies, known));
     })();

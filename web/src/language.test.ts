@@ -301,6 +301,7 @@ test("every code has its words in both languages", () => {
     confirmation_changed: {},
     too_late: {},
     not_failed: {},
+    no_bring_back: {},
     title_missing: { media: "series" },
     folder_moved: { library: "tv/B", copy: "tv/A" },
     other_videos: { files: ["movies/A/b.mkv"] },
