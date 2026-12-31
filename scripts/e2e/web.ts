@@ -69,6 +69,7 @@ export class Web {
     });
     if (answer.status !== 303) throw new Error(`sign-in: ${answer.status}`);
     this.cookie = answer.headers.get("set-cookie")!.split(";")[0]!;
+    this.world.secrets.push(this.cookie.slice(this.cookie.indexOf("=") + 1));
   }
 
   async send(form: Form, more: [string, string][] = []) {

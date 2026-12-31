@@ -1,11 +1,13 @@
 // What only a real browser can tell. It runs in the container of Playwright, with
 // `playwright-core` installed next to the copy of this file.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 
 const told = JSON.parse(readFileSync(new URL("told.json", import.meta.url)));
 const mode = process.argv[2];
+/** The values of the cookies of every session, to look for them in the logs. */
+const cookies = new Set();
 
 function check(holds, what) {
   if (!holds) throw new Error(what);
@@ -24,6 +26,7 @@ async function signedIn(browser, options = {}) {
   await page.locator("#password").fill(told.password);
   await page.locator('form[action="/login"] button').click();
   await page.waitForURL(`${told.url}/`);
+  for (const { value } of await context.cookies()) cookies.add(value);
   return page;
 }
 
@@ -99,41 +102,36 @@ async function narrow(page, name) {
   check(found.small.length === 0, `${name}: too small to tap: ${JSON.stringify(found.small)}`);
 }
 
+/** Captures each view in every language, theme and width, once it shows what it is meant to. */
 async function screens(browser) {
-  const pages = {
-    library: "/",
-    jobs: "/jobs",
-    job: `/jobs/${told.job}`,
-    confirmation: `/jobs/${told.job}/confirm`,
-    archived: "/archived",
-  };
   for (const [language, choose] of [["en", "English"], ["es", "Español"]]) {
     for (const theme of ["light", "dark"]) {
       for (const width of [360, 1280]) {
-        const shot = async (page, name) => {
-          const file = `${name}-${language}-${theme}-${width}`;
-          if (width === 360) await narrow(page, file);
-          await page.screenshot({ path: `/screens/${file}.png`, fullPage: true });
-        };
         const options = { colorScheme: theme, viewport: { width, height: 800 } };
         const page = await signedIn(browser, options);
         await page.getByRole("button", { name: choose }).click();
-        for (const [name, path] of Object.entries(pages)) {
-          await page.goto(path);
+        await page.waitForSelector(`html[lang="${language}"]`);
+        for (const { name, path, shows, signedOut } of told.views) {
+          // The sign-in is looked at without a session, in the language that was chosen.
+          const context = signedOut
+            ? await browser.newContext({ baseURL: told.url, ignoreHTTPSErrors: true, ...options })
+            : null;
+          const at = context === null ? page : await context.newPage();
+          await at.goto(path);
           // Every series open, to see its seasons.
-          await page.evaluate(() => {
+          await at.evaluate(() => {
             for (const each of document.querySelectorAll("details")) each.open = true;
           });
-          check((await page.locator("h1").count()) === 1, `${path} has no title`);
-          check((await page.locator("html").getAttribute("lang")) === language, `${path} is not in ${language}`);
-          await shot(page, name);
+          check((await at.locator("h1").count()) === 1, `${path} has no title`);
+          check((await at.locator("html").getAttribute("lang")) === language, `${path} is not in ${language}`);
+          for (const selector of shows) {
+            check((await at.locator(selector).count()) > 0, `${name}: ${path} does not show ${selector}`);
+          }
+          const file = `${name}-${language}-${theme}-${width}`;
+          if (width === 360) await narrow(at, file);
+          await at.screenshot({ path: `/screens/${file}.png`, fullPage: true });
+          await context?.close();
         }
-        // The sign-in, without a session, in the language that was chosen.
-        const out = await browser.newContext({ baseURL: told.url, ignoreHTTPSErrors: true, ...options });
-        const login = await out.newPage();
-        await login.goto("/login");
-        await shot(login, "login");
-        await out.close();
         await page.context().close();
       }
     }
@@ -147,5 +145,6 @@ const browser = await chromium.launch();
 try {
   await { plain, live, screens }[mode](browser);
 } finally {
+  writeFileSync(new URL("cookies.json", import.meta.url), JSON.stringify([...cookies]));
   await browser.close();
 }

@@ -1,12 +1,21 @@
 // The cases of the end-to-end test. Jobs are asked for and confirmed through the forms
 // of the pages. Each case leaves the library as it found it, but for what it says.
 
-import { existsSync, linkSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import {
   BUNNY,
   RELEASE,
+  ROOT,
   SERIES,
   sleep,
   SINTEL,
@@ -326,6 +335,7 @@ const proxy: Case = async () => {
   const login = await ask("/login", { password: world.password });
   same(login.status, 303, "sign-in");
   cookie = login.set!.split(";")[0]!;
+  world.secrets.push(cookie.slice(cookie.indexOf("=") + 1));
   const csrf = async () =>
     /name="_csrf" value="([^"]+)"/.exec((await ask("/jobs")).page)![1]!;
   const spanish = { _csrf: await csrf(), language: "es" };
@@ -360,30 +370,138 @@ const browser: Case = async () => {
   }
 };
 
-const screens: Case = async () => {
-  // Something of each: archived and asked for again, an unfinished copy and a confirmation.
-  await web.finish(await web.archive(SERIES, 1));
+interface View {
+  name: string;
+  path: string;
+  /** What has to be on the page for it to be in the state that is captured. */
+  shows: string[];
+  signedOut?: true;
+}
+
+const capture = (views: View[]) => world.browser("screens", { views });
+const jobView = (name: string, id: number, ...shows: string[]): View => ({
+  name,
+  path: `/jobs/${id}`,
+  shows,
+});
+
+async function captureConfirmation(name: string, id: number) {
+  await web.reaches(id, "awaiting_confirmation", 900);
+  await capture([
+    { name, path: `/jobs/${id}/confirm`, shows: ['form[action$="/confirm"]'] },
+  ]);
+}
+
+/** Something of each: archived and asked for again, and an unfinished copy. */
+async function capturePages() {
+  const done = await web.archive(SERIES, 1);
+  await web.finish(done);
   const series = await fawlty();
-  const monitor = async (monitored: boolean) =>
-    world.app("sonarr", "PUT", `/series/${series.id}`, {
-      ...(await fawlty()),
-      seasons: (await fawlty()).seasons.map((s: any) =>
+  const monitor = async (monitored: boolean) => {
+    const now = await fawlty();
+    await world.app("sonarr", "PUT", `/series/${series.id}`, {
+      ...now,
+      seasons: now.seasons.map((s: any) =>
         s.seasonNumber === 1 ? { ...s, monitored } : s,
       ),
     });
+  };
   await monitor(true);
   const given = await web.archive(SINTEL);
   await web.reaches(given, "awaiting_confirmation");
   await web.cancel(given);
   await until("the unfinished copy", () => offered("discard", SINTEL_UNIT));
+  await capture([
+    { name: "login", path: "/login", shows: ["#password"], signedOut: true },
+    { name: "library", path: "/", shows: ["main h3"] },
+    { name: "jobs", path: "/jobs", shows: ['main a[href^="/jobs/"]'] },
+    jobView("job", done, ".state-done"),
+    {
+      name: "archived",
+      path: "/archived",
+      shows: [".warning", 'input[value="discard"]', 'input[value="restore"]'],
+    },
+  ]);
+  await monitor(false);
+}
+
+async function captureConfirmations() {
+  const discarding = await web.ofUnit("discard", SINTEL_UNIT);
+  await captureConfirmation("confirm-discard", discarding);
+  await web.finish(discarding);
+
+  const restoring = await web.ofUnit("restore", SEASON_1);
+  await captureConfirmation("confirm-restore", restoring);
+  await web.finish(restoring);
+
   const asked = await web.archive(SERIES, 2);
-  await web.reaches(asked, "awaiting_confirmation");
-  await world.browser("screens", { job: asked });
+  await captureConfirmation("confirm-archive", asked);
   await web.cancel(asked);
   await discard(SEASON_2);
-  await discard(SINTEL_UNIT);
-  await monitor(false);
-  await bringBack(SEASON_1);
+}
+
+async function captureWaitingAndFailed() {
+  linkSync(join(world.media(), world.movie(TEARS)), link());
+  try {
+    const waiting = await web.archive(TEARS);
+    await web.reaches(waiting, "inspecting", 180, (why) =>
+      why.includes("A torrent is still seeding"),
+    );
+    await capture([jobView("job-waiting", waiting, "p.wait")]);
+    await web.cancel(waiting);
+  } finally {
+    rmSync(link(), { force: true });
+  }
+
+  const foreign = join(world.disk(), TEARS_UNIT, `${TEARS}.mkv`);
+  mkdirSync(join(foreign, ".."), { recursive: true });
+  writeFileSync(foreign, "another content");
+  try {
+    const failing = await web.archive(TEARS);
+    await web.reaches(failing, "failed");
+    await capture([jobView("job-failed", failing, ".state-failed", "p.error + .detail")]);
+    await web.cancel(failing);
+  } finally {
+    rmSync(foreign, { force: true });
+  }
+}
+
+async function captureCopyingAndPaused() {
+  // Copied first, being first by name, and slow enough for the eight captures.
+  const extra = join(world.media(), SINTEL_UNIT, "0-extra.bin");
+  writeFileSync(extra, Buffer.alloc(200 << 20, "freezarr"));
+  try {
+    await world.startWorker(2, [["test", "!", "-e", world.busy()]]);
+    await sleep(2000);
+    const id = await web.archive(SINTEL);
+    const shows = async (what: string) => (await web.job(id)).page.includes(what);
+    await until("the copy to have a speed", () => shows('class="speed"'));
+    await capture([jobView("job-copying", id, ".state-copying", ".speed", ".eta")]);
+    // The pause starts when the worker gets to the next file.
+    writeFileSync(world.busy(), "");
+    await until("the pause", () => shows('<small lang="en">'), 240);
+    await capture([jobView("job-paused", id, "p.wait small")]);
+    await web.cancel(id);
+  } finally {
+    rmSync(world.busy(), { force: true });
+    rmSync(extra, { force: true });
+    await world.startWorker();
+  }
+  await until("the temporaries to go", async () =>
+    onDisk().every((path) => path === ".freezarr-disk.json"),
+  );
+}
+
+const screens: Case = async () => {
+  const folder = join(ROOT, ".cache/screens");
+  mkdirSync(folder, { recursive: true });
+  const pictures = () => readdirSync(folder).filter((f) => f.endsWith(".png"));
+  for (const old of pictures()) rmSync(join(folder, old));
+  await capturePages();
+  await captureConfirmations();
+  await captureWaitingAndFailed();
+  await captureCopyingAndPaused();
+  same(pictures().length, 96, "captures");
 };
 
 const secrets: Case = async () => {
@@ -444,6 +562,7 @@ async function main(): Promise<number> {
     try {
       if (name === "hardlink" && early !== null) throw early;
       await CASES[name]!();
+      if (stopping) break;
       console.log(`ok ${name}`);
     } catch (error) {
       if (stopping) break;
@@ -452,6 +571,8 @@ async function main(): Promise<number> {
       await tidy().catch(() => {});
     }
   }
+  // A run that was cut says nothing of how it ended.
+  if (stopping) return 130;
   console.log(
     failed === 0
       ? `e2e: ok (${names.length} cases)`
@@ -461,7 +582,11 @@ async function main(): Promise<number> {
 }
 
 let stopping = false;
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
+// Closing the terminal sends SIGHUP, and after it there is nowhere to write: the way out goes on.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", () => {});
+}
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.on(signal, () => {
     if (stopping) return;
     stopping = true;

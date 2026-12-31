@@ -102,11 +102,16 @@ export class World {
 
   // Processes and containers.
 
+  /** Nothing is started nor made once the way out has begun: it would be left behind. */
+  private alive() {
+    if (this.closing) throw new Fatal("stopping");
+  }
+
   async run(
     command: string[],
     options: { cwd?: string; env?: Record<string, string> } = {},
   ): Promise<string> {
-    if (this.closing) throw new Fatal("stopping");
+    this.alive();
     const child = Bun.spawn(command, {
       stdin: "ignore",
       stdout: "pipe",
@@ -159,6 +164,7 @@ export class World {
   }
 
   private spawn(name: string, command: string[], env: Record<string, string>) {
+    this.alive();
     const out = openSync(this.log(name), "a");
     const child = Bun.spawn(command, {
       cwd: ROOT,
@@ -192,7 +198,10 @@ export class World {
     );
   }
 
-  private workerConfig(bandwidth: number, disk = "") {
+  /** While it is there, the worker is busy, if it was started to look at it. */
+  busy = () => join(this.dir, "busy");
+
+  private workerConfig(bandwidth: number, disk = "", idle: string[][] = []) {
     const command = [WORKER, "agent", "--root", this.media()];
     writeFileSync(
       join(this.dir, "worker.toml"),
@@ -209,6 +218,8 @@ min_free_gib = 1
 url = "http://127.0.0.1:${this.ports.web}"
 token_file = ${JSON.stringify(join(this.dir, "token"))}
 poll_seconds = 1
+[busy]
+idle_commands = ${JSON.stringify(idle)}
 [power]
 inhibit_sleep = false
 `,
@@ -217,9 +228,9 @@ inhibit_sleep = false
 
   private diskId = "";
 
-  async startWorker(bandwidth = 0) {
+  async startWorker(bandwidth = 0, idle: string[][] = []) {
     await this.kill("worker");
-    this.workerConfig(bandwidth, this.diskId);
+    this.workerConfig(bandwidth, this.diskId, idle);
     const config = join(this.dir, "worker.toml");
     this.spawn("worker", [WORKER, "--config", config, "daemon"], {});
   }
@@ -311,6 +322,7 @@ inhibit_sleep = false
   // Setting it all up.
 
   private video(path: string, seconds = 20, rate = 24) {
+    this.alive();
     mkdirSync(join(path, ".."), { recursive: true });
     return this.run([
       "ffmpeg",
@@ -349,11 +361,13 @@ inhibit_sleep = false
     for (const title of [SINTEL, TEARS]) {
       await this.video(join(this.media(), this.movie(title)));
     }
+    this.alive();
     mkdirSync(join(this.media(), "dl"), { recursive: true });
     await this.video(join(this.media(), "dl", `${RELEASE}.mkv`), 600, 1);
   }
 
   private linuxserver(app: string, port: number, extra: string[] = []) {
+    this.alive();
     mkdirSync(join(this.dir, app), { recursive: true });
     return this.container(
       app,
@@ -695,6 +709,9 @@ https://localhost:${this.ports.caddy} {
       "/pw/browser.mjs",
       mode,
     ]);
+    // The sessions of the browser, which no log may have either.
+    const sessions = readFileSync(join(dir, "cookies.json"), "utf8");
+    this.secrets.push(...(JSON.parse(sessions) as string[]));
   }
 
   async start() {
