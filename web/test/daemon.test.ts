@@ -30,6 +30,7 @@ const MOVIE = "movies/Invented Movie (2003)";
 const VIDEO = `${MOVIE}/Invented Movie (2003).mkv`;
 const WORDS = `${MOVIE}/Invented Movie (2003).es.srt`;
 const MIB = 1 << 20;
+const HOUR = 3600_000;
 /** How often the cycle of the web runs here. Each time, its clock goes 5 s on. */
 const CYCLE_MS = 700;
 const PATIENCE_MS = 60_000;
@@ -87,13 +88,28 @@ afterEach(async () => {
   cleanup = [];
 });
 
+/** A folder that goes away with the test. */
+function scratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), "freezarr-daemon."));
+  cleanup.push(async () => rmSync(dir, { recursive: true }));
+  return dir;
+}
+
+interface Setup {
+  /** In MiB/s; 0 is as fast as it goes. */
+  bandwidth?: number;
+  /** Where the worker asks, if not the web itself. */
+  url?: (port: number) => string;
+  /** A script that fails while the machine is busy. It gets the folder of the test. */
+  idle?: string;
+}
+
 /** A house whose worker is the program, not the fake one. */
-async function real(bandwidth = 0) {
+async function real({ bandwidth = 0, url, idle }: Setup = {}) {
   if (!existsSync(WORKER)) {
     throw new Error("build the worker first: scripts/cargo.sh build");
   }
-  const dir = mkdtempSync(join(tmpdir(), "freezarr-daemon."));
-  cleanup.push(async () => rmSync(dir, { recursive: true }));
+  const dir = scratch();
   const library = join(dir, "library");
   const disk = join(dir, "disk");
   mkdirSync(library);
@@ -114,6 +130,10 @@ async function real(bandwidth = 0) {
     asked,
     library,
   ];
+  const script = join(dir, "idle.sh");
+  if (idle !== undefined) writeFileSync(script, idle);
+  const busy = idle === undefined ? [] : [["sh", script, dir]];
+  const web = url?.(home.port!) ?? `http://127.0.0.1:${home.port}`;
   const config = join(dir, "worker.toml");
   const configure = (id: string) =>
     writeFileSync(
@@ -128,9 +148,11 @@ min_free_gib = 0
 [library_limits]
 min_free_gib = 0
 [web]
-url = "http://127.0.0.1:${home.port}"
+url = ${JSON.stringify(web)}
 token_file = ${JSON.stringify(token)}
 poll_seconds = 1
+[busy]
+idle_commands = ${JSON.stringify(busy)}
 [power]
 inhibit_sleep = false
 `,
@@ -142,10 +164,10 @@ inhibit_sleep = false
   configure(id);
 
   const log = join(dir, "worker.log");
-  const start = () => {
+  const start = (env: Record<string, string> = {}, ...args: string[]) => {
     const out = openSync(log, "a");
-    const daemon = Bun.spawn([WORKER, "--config", config, "daemon"], {
-      env: { PATH: process.env.PATH },
+    const daemon = Bun.spawn([WORKER, "--config", config, "daemon", ...args], {
+      env: { PATH: process.env.PATH, ...env },
       stdin: "ignore",
       stdout: "ignore",
       stderr: out,
@@ -157,6 +179,8 @@ inhibit_sleep = false
     });
     return daemon;
   };
+  /** What the worker has logged. */
+  const said = () => readFileSync(log, "utf8");
 
   /** Runs the cycle of the web until it holds, while the worker does what it is given. */
   const wait = async (holds: () => boolean) => {
@@ -164,8 +188,9 @@ inhibit_sleep = false
     let cycled = 0;
     while (!holds()) {
       if (Date.now() > end) {
-        const said = readFileSync(log, "utf8");
-        throw new Error(`it did not happen:\n${said}\n${home.logs.join("\n")}`);
+        throw new Error(
+          `it did not happen:\n${said()}\n${home.logs.join("\n")}`,
+        );
       }
       if (Date.now() - cycled >= CYCLE_MS) {
         await home.tick();
@@ -187,7 +212,8 @@ inhibit_sleep = false
     return Math.max(0, ...sizes.map((stat) => stat?.size ?? 0));
   };
 
-  return { home, library, disk, asked, start, wait, reaches, copying };
+  const at = { home, dir, library, disk, asked };
+  return { ...at, start, said, wait, reaches, copying };
 }
 
 /** A movie whose video takes a few seconds to copy at 8 MiB/s. */
@@ -196,6 +222,75 @@ function longMovie(at: Awaited<ReturnType<typeof real>>) {
   const content = Buffer.alloc(24 * MIB, "freezarr");
   writeFileSync(join(at.library, VIDEO), content);
   return { movie, content };
+}
+
+interface Front {
+  tls?: { cert: string; key: string };
+  /** What it answers 502 to, by the body. */
+  down?: (body: string) => boolean;
+}
+
+/** A server in front of the web, as a proxy is; returns where it listens. */
+function front(port: number, { tls, down }: Front): string {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    ...(tls !== undefined && { tls }),
+    fetch: async (request) => {
+      const { pathname } = new URL(request.url);
+      const body = await request.text();
+      if (down?.(body)) return new Response("made up", { status: 502 });
+      const { method, headers } = request;
+      return fetch(`http://127.0.0.1:${port}${pathname}`, {
+        method,
+        headers,
+        body,
+      });
+    },
+  });
+  cleanup.push(async () => void server.stop(true));
+  return `${tls ? "https" : "http"}://127.0.0.1:${server.port}`;
+}
+
+/** A CA of the test's own and a certificate of this machine that it signs, made now. */
+function certificates() {
+  const dir = scratch();
+  const openssl = (...args: string[]) => {
+    const run = Bun.spawnSync(["openssl", ...args], { cwd: dir });
+    if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+  };
+  const key = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
+  const request = (...args: string[]) =>
+    openssl("req", ...key.split(" "), ...args);
+  writeFileSync(
+    join(dir, "server.ext"),
+    "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+  );
+  request(
+    ...["-x509", "-days", "2", "-subj", "/CN=freezarr test CA"],
+    ...["-keyout", "ca.key", "-out", "ca.pem"],
+  );
+  request(
+    ...["-subj", "/CN=127.0.0.1"],
+    ...["-keyout", "server.key", "-out", "server.csr"],
+  );
+  openssl(
+    ...["x509", "-req", "-days", "2", "-extfile", "server.ext"],
+    ...["-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial"],
+    ...["-in", "server.csr", "-out", "server.pem"],
+  );
+  const read = (name: string) => readFileSync(join(dir, name), "utf8");
+  const tls = { cert: read("server.pem"), key: read("server.key") };
+  return { ca: join(dir, "ca.pem"), tls };
+}
+
+/** Another video in the place of the one that was copied, with its name and size. */
+function replaced(library: string): string {
+  const at = join(library, VIDEO);
+  const other = readFileSync(at, "latin1").toUpperCase();
+  writeFileSync(`${at}.new`, other, "latin1");
+  renameSync(`${at}.new`, at);
+  return other;
 }
 
 const confirmable = (job: Job) => job.state === "awaiting_confirmation";
@@ -236,7 +331,7 @@ test(
 test(
   "a worker killed in the middle of a copy goes on where it was",
   async () => {
-    const at = await real(8);
+    const at = await real({ bandwidth: 8 });
     const { movie, content } = longMovie(at);
     const id = await at.home.archiveMovie(movie.id);
     const daemon = at.start();
@@ -262,7 +357,7 @@ test(
 test(
   "without the mark of the disk the job waits, and goes on once it is back",
   async () => {
-    const at = await real(8);
+    const at = await real({ bandwidth: 8 });
     const { movie, content } = longMovie(at);
     const id = await at.home.archiveMovie(movie.id);
     at.start();
@@ -278,6 +373,179 @@ test(
     await at.reaches(id, confirmable);
     expect(at.home.job(id).waitReason).toBeNull();
     expect(readFileSync(join(at.disk, VIDEO)).equals(content)).toBe(true);
+  },
+  TEST_MS,
+);
+
+test(
+  "a web with a certificate of a private CA is reached only with its root",
+  async () => {
+    const { ca, tls } = certificates();
+    const at = await real({ url: (port) => front(port, { tls }) });
+    const polled = () =>
+      at.home.db.query("SELECT 1 FROM worker").get() !== null;
+
+    const without = at.start();
+    await at.wait(() => at.said().includes("certificate is not trusted"));
+    expect(polled()).toBe(false);
+    without.kill("SIGKILL");
+    await without.exited;
+
+    at.start({ SSL_CERT_FILE: ca });
+    await at.wait(polled);
+  },
+  TEST_MS,
+);
+
+test(
+  "the web takes a list that is under 16 MiB compact, and is told of one that is over",
+  async () => {
+    const at = await real();
+    const { home, disk } = at;
+    const records = Array.from({ length: 30_000 }, (_, i) => ({
+      path: `${String(i).padStart(6, "0")}.mkv`,
+      size: 1,
+      mtime_ns: "1",
+      sha256: "0".repeat(64),
+      tracked: false,
+    }));
+    const unit = (n: number) => `movies/Invented ${n} (2003)`;
+    const manifest = (n: number) => {
+      mkdirSync(join(disk, unit(n)), { recursive: true });
+      const said = {
+        schema: 1,
+        status: "verified",
+        release_started: false,
+        unit: unit(n),
+        kind: "movie",
+        title: "Invented",
+        year: 2003,
+        season: null,
+        ids: { tvdb: null, tmdb: n, imdb: null },
+        archived_at: "2001-01-01T00:00:00Z",
+        files: records,
+        monitoring: null,
+      };
+      writeFileSync(
+        join(disk, unit(n), ".freezarr.json"),
+        JSON.stringify(said),
+      );
+    };
+    const results = () =>
+      (
+        home.db
+          .query(
+            `SELECT result FROM tasks
+             WHERE kind = 'list_archives' AND result IS NOT NULL ORDER BY id`,
+          )
+          .all() as { result: string }[]
+      ).map(({ result }) => JSON.parse(result));
+    /** Asks for the list of the disk, and returns what the web got. */
+    const read = async () => {
+      const before = results().length;
+      await home.post("/archived/read");
+      await at.wait(() => results().length > before);
+      return results()[before];
+    };
+    at.start();
+
+    for (const n of [0, 1, 2]) manifest(n);
+    const taken = await read();
+    expect(taken.status).toBe("ok");
+    expect(taken.output.manifests.length).toBe(3);
+    // With indentation it would not fit: it is sent compact.
+    expect(JSON.stringify(taken).length).toBeLessThan(16 * MIB);
+    expect(JSON.stringify(taken, null, 2).length).toBeGreaterThan(16 * MIB);
+
+    for (const n of [3, 4]) manifest(n);
+    expect(await read()).toEqual({
+      status: "failed",
+      code: "unsupported",
+      retryable: false,
+      message: "the result is bigger than what the web or its proxy accepts",
+    });
+
+    // And it goes on working.
+    for (const n of [3, 4]) rmSync(join(disk, unit(n)), { recursive: true });
+    expect((await read()).status).toBe("ok");
+  },
+  TEST_MS,
+);
+
+test(
+  "a video replaced while a recheck waits for the machine is not deleted",
+  async () => {
+    // Busy from the first listing of the library after the test arms it, until it disarms.
+    // The pause lets `tee` write what the agent was asked.
+    const idle = `sleep 0.2
+[ -e "$1/armed" ] || exit 0
+tail -c "+$(($(cat "$1/armed") + 1))" "$1/agent.log" | grep -q '"op":"list"' && exit 1
+exit 0
+`;
+    const at = await real({ idle });
+    const { home, library } = at;
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    at.start();
+    await at.reaches(id, confirmable);
+
+    // More than a day after the copy, so the recheck reads it again, and waits to do so.
+    home.world.now += 25 * HOUR;
+    const armed = join(at.dir, "armed");
+    writeFileSync(armed, String(statSync(at.asked).size));
+    await home.confirm(id);
+    await at.wait(() => at.said().includes("waiting: sh says it is busy"));
+    const other = replaced(library);
+    rmSync(armed);
+
+    const video = join(library, VIDEO);
+    await at.wait(
+      () => home.codes(id).includes("invalidated") || !existsSync(video),
+    );
+    expect(readFileSync(video, "latin1")).toBe(other);
+    expect(home.job(id).attempt).toBe(2);
+  },
+  TEST_MS,
+);
+
+test(
+  "a recheck that could not be delivered in time is done again",
+  async () => {
+    let down = false;
+    let held = 0;
+    const at = await real({
+      url: (port) =>
+        front(port, {
+          down: (body) => {
+            const it = down && body.includes('"recheck_source"');
+            if (it) held++;
+            return it;
+          },
+        }),
+    });
+    const { home, library } = at;
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    // 2 s instead of the 5 minutes: less than the wait before trying again.
+    at.start({}, "--recheck-expires-after", "2");
+    await at.reaches(id, confirmable);
+
+    down = true;
+    await home.confirm(id);
+    await at.wait(() => held > 0);
+    // Hours go by with the web unreachable, and meanwhile the video is another one.
+    const other = replaced(library);
+    home.world.now += 3 * HOUR;
+    down = false;
+
+    const video = join(library, VIDEO);
+    await at.wait(
+      () => home.codes(id).includes("invalidated") || !existsSync(video),
+    );
+    expect(readFileSync(video, "latin1")).toBe(other);
+    expect(at.said()).toContain(
+      "the check expired before it could be delivered",
+    );
   },
   TEST_MS,
 );
