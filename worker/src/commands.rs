@@ -170,9 +170,15 @@ pub fn delete_archive(config: &Path, unit: &UnitPath) -> anyhow::Result<()> {
             println!("  {}", shown(path.as_str()));
         }
     }
-    if !plan.replaced.is_empty() {
+    // What a cut deletion already took from the disk is no longer there to be lost.
+    let lost: Vec<_> = plan
+        .replaced
+        .iter()
+        .filter(|video| plan.delete.iter().any(|file| file.path == video.path))
+        .collect();
+    if !lost.is_empty() {
         println!("Only the disk has this version of these videos: deleting it is final.");
-        for file in &plan.replaced {
+        for file in lost {
             let path = format!("{}/{}", unit.as_str(), file.path.as_str());
             println!("{:>10}  {}", gb(file.size), shown(&path));
         }
