@@ -1040,7 +1040,9 @@ impl<'a> Engine<'a> {
                 .collect(),
             _ => Vec::new(),
         };
-        self.check_delete(unit, &videos, &listing, &replaced, true)
+        let plan = self.check_delete(unit, &videos, &listing, &replaced, true)?;
+        require_comparable_size(&plan)?;
+        Ok(plan)
     }
 
     /// Everything that has to hold before a copy is deleted. `confirmed` is what the library
@@ -1191,6 +1193,18 @@ fn as_copied(there: &FileInfo, record: &ManifestFile) -> bool {
     (&there.path, there.size, &there.mtime_ns) == (&record.path, record.size, &record.mtime_ns)
 }
 
+/// Whether a file of the library is one of the copy, as it was copied.
+fn of_the_copy(there: &FileInfo, manifest: &Manifest) -> bool {
+    manifest.files.iter().any(|record| as_copied(there, record))
+}
+
+/// The episodes that a video of a copy may hold.
+fn held_episodes(path: &str) -> Result<BTreeSet<(u32, u32)>, Failure> {
+    episodes(name_of(path), true).ok_or_else(|| {
+        changed("its name does not say which episodes it holds: resolve it by hand").at(path)
+    })
+}
+
 /// An exception to every video having to be back: one of the copy may be lost with it if the library no longer has it
 /// as it was copied but has another version, of the movie or of each of its episodes. Returns
 /// the videos the library has.
@@ -1236,12 +1250,13 @@ fn require_other_version(
 
     match manifest.kind {
         UnitKind::Movie => {
-            let copied = manifest.files.iter().filter(|r| is_video(r)).count();
-            if library.len() < copied {
+            // One that stayed as it was copied is no other version of one that did not.
+            let other = library.iter().filter(|f| !of_the_copy(f, manifest)).count();
+            if other < lost.len() {
                 let why = format!(
                     "the library does not have it as it was archived, and has no other version: \
-                     it has {} videos and the copy {copied}",
-                    library.len()
+                     videos that are not of the copy: {other}, videos of the copy to lose: {}",
+                    lost.len()
                 );
                 let first = lost
                     .first()
@@ -1257,11 +1272,7 @@ fn require_other_version(
                 .collect();
             for record in lost {
                 let path = full(&record.path);
-                let held = episodes(name_of(&path), true).ok_or_else(|| {
-                    let why = "its name does not say which episodes it holds: resolve it by hand";
-                    changed(why).at(&path)
-                })?;
-                if let Some((season, episode)) = held.difference(&there).next() {
+                if let Some((season, episode)) = held_episodes(&path)?.difference(&there).next() {
                     let why =
                         format!("the library has no other version of S{season:02}E{episode:02}");
                     return Err(changed(why).at(&path));
@@ -1270,6 +1281,68 @@ fn require_other_version(
         }
     }
     Ok(library)
+}
+
+/// By hand nothing says which video of the library is the movie or an episode, and a sample
+/// would pass for another version: one has to measure at least half as much as what is lost.
+/// Of an episode, half of its share of the video that is lost. The app does say, and a smaller
+/// version may well be the right one.
+fn require_comparable_size(plan: &DeletePlan) -> Result<(), Failure> {
+    let Some(manifest) = &plan.manifest else {
+        return Ok(());
+    };
+    let full = |path: &RelPath| format!("{}/{}", plan.unit.as_str(), path.as_str());
+    let size = |bytes: u64| format!("{} ({bytes} bytes)", gb(bytes));
+    let too_small = |lost: &ManifestFile, of: String, other: u64| {
+        let why = format!(
+            "it measures {}{of} the library has one of {}: less than half. If that is its other \
+             version, resolve it from the web or by hand",
+            size(lost.size),
+            size(other)
+        );
+        changed(why).at(&full(&lost.path))
+    };
+    match manifest.kind {
+        UnitKind::Movie => {
+            // The largest of each side, one for one.
+            let mut lost: Vec<&ManifestFile> = plan.replaced.iter().collect();
+            let mut other: Vec<u64> = plan
+                .videos
+                .iter()
+                .filter(|f| !of_the_copy(f, manifest))
+                .map(|f| f.size)
+                .collect();
+            lost.sort_by_key(|record| Reverse(record.size));
+            other.sort_by_key(|bytes| Reverse(*bytes));
+            for (lost, other) in lost.into_iter().zip(other) {
+                if other.saturating_mul(2) < lost.size {
+                    return Err(too_small(lost, " and".to_owned(), other));
+                }
+            }
+        }
+        UnitKind::Season => {
+            for lost in &plan.replaced {
+                let held = held_episodes(&full(&lost.path))?;
+                let shares = 2 * held.len() as u64;
+                for &(season, episode) in &held {
+                    let holds = |f: &&FileInfo| {
+                        episodes(name_of(f.path.as_str()), false)
+                            .is_some_and(|there| there.contains(&(season, episode)))
+                    };
+                    let largest = plan.videos.iter().filter(holds).map(|f| f.size).max();
+                    let largest = largest.unwrap_or(0);
+                    if largest.saturating_mul(shares) < lost.size {
+                        let of = format!(
+                            " for {} episodes, and of S{season:02}E{episode:02}",
+                            held.len()
+                        );
+                        return Err(too_small(lost, of, largest));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The episodes, as season and number, that the name of a video tells of: `S02E01`,
