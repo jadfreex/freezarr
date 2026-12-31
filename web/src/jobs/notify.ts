@@ -11,7 +11,8 @@ import { formatter } from "../format";
 import { type Language, savedLanguage } from "../language";
 import { phrase, texts } from "../texts";
 
-export type NoticeKind = "confirm" | "done" | "failed";
+/** `changed`: a confirmation was thrown away and the job starts over. */
+export type NoticeKind = "confirm" | "done" | "failed" | "changed";
 
 export interface NoticeJob {
   id: number;

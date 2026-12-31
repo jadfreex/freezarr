@@ -15,7 +15,7 @@ import type { UnitKind } from "../generated/UnitKind";
 import type { UnreadableManifest } from "../generated/UnreadableManifest";
 
 export const PROTOCOL = 1;
-const SCHEMA = 1;
+export const SCHEMA = 1;
 
 export class ParseError extends Error {}
 
