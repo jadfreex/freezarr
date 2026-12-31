@@ -7,7 +7,7 @@ export type DeleteUnit = {
   unit: UnitPath;
   tracked: Array<RelPath>;
   /**
-   * What `restore_copy` returned, or `inspect` when discarding a copy.
+   * What the last `inspect` returned, also after a restore.
    */
   files: Array<FileInfo>;
   /**

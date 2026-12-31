@@ -1195,7 +1195,7 @@ fn rechecking_compares_the_originals_and_the_copies() {
     };
     let recheck = |rehash| {
         let units = std::slice::from_ref(&source);
-        world.run(|_| {}, |engine| engine.recheck_source(units, rehash))
+        world.run(|_| {}, |engine| engine.recheck_source(units, rehash, false))
     };
     recheck(false).unwrap();
     recheck(true).unwrap();
@@ -1204,6 +1204,12 @@ fn rechecking_compares_the_originals_and_the_copies() {
     world.put("movies/Film (2001)/late.srt", "late");
     assert_fails(recheck(false), ErrorCode::Changed);
     fs::remove_file(world.library("movies/Film (2001)/late.srt")).unwrap();
+
+    // Neither is one under another name, although there are as many as were copied.
+    let renamed = world.library("movies/Film (2001)/renamed.srt");
+    fs::rename(world.library(SUBTITLE), &renamed).unwrap();
+    assert_fails(recheck(false), ErrorCode::Changed);
+    fs::rename(&renamed, world.library(SUBTITLE)).unwrap();
 
     // A bad block on the disk: only reading it again shows it.
     rewrite(&world.disk(SUBTITLE), "a subtitlE", true);
@@ -1220,6 +1226,58 @@ fn rechecking_compares_the_originals_and_the_copies() {
     assert_fails(recheck(false), ErrorCode::Changed);
     assert_eq!(tree(&world.library("")).len(), before.len() - 1);
     assert_eq!(world.manifest().status, ManifestStatus::Verified);
+}
+
+#[test]
+fn a_started_deletion_is_rechecked_with_what_is_left() {
+    let world = World::with_movie();
+    let task = clean_task(&world, MOVIE);
+    let source = SourceUnit {
+        unit: task.unit,
+        files: task.files,
+    };
+    let recheck = |rehash| {
+        let units = std::slice::from_ref(&source);
+        world.run(|_| {}, |engine| engine.recheck_source(units, rehash, true))
+    };
+
+    // The video is gone, as after the app deleted it, and then something else arrives: neither
+    // one stops it, and nothing is deleted.
+    fs::remove_file(world.library(VIDEO_FILE)).unwrap();
+    recheck(false).unwrap();
+    world.put("movies/Film (2001)/late.srt", "late");
+    let before = tree(&world.library(""));
+    recheck(false).unwrap();
+    recheck(true).unwrap();
+    assert_eq!(tree(&world.library("")), before);
+
+    // The copy of what is gone is the only one there is.
+    let content = "thirty bytes of a short video.";
+    rewrite(
+        &world.disk(VIDEO_FILE),
+        "thirty bytes of a short videO.",
+        true,
+    );
+    recheck(false).unwrap();
+    assert_fails(recheck(true), ErrorCode::Changed);
+    rewrite(&world.disk(VIDEO_FILE), "shorter", true);
+    assert_fails(recheck(false), ErrorCode::Changed);
+    fs::remove_file(world.disk(VIDEO_FILE)).unwrap();
+    assert_fails(recheck(false), ErrorCode::Changed);
+    fs::write(world.disk(VIDEO_FILE), content).unwrap();
+    recheck(true).unwrap();
+
+    // What is still there has to be as it was copied: its date and its inode too.
+    let modified = fs::metadata(world.library(SUBTITLE))
+        .unwrap()
+        .modified()
+        .unwrap();
+    date(&world.library(SUBTITLE), 1);
+    assert_fails(recheck(false), ErrorCode::Changed);
+    set_modified(&File::open(world.library(SUBTITLE)).unwrap(), modified).unwrap();
+    recheck(false).unwrap();
+    replace(&world.library(SUBTITLE));
+    assert_fails(recheck(false), ErrorCode::Changed);
 }
 
 #[test]

@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "task": {
+    "kind": "recheck_source",
+    "id": 3,
+    "job_id": 1,
+    "units": [],
+    "rehash": false
+  }
+}

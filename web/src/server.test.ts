@@ -333,13 +333,13 @@ test("the token of the worker opens no page and a cookie does not open its API",
       expect(answer.status).toBe(401);
       expect(answer.headers.get("www-authenticate")).toBe("Bearer");
     }
-    // It sends no origin and no CSRF token. There is nothing there yet.
+    // It sends no origin and no CSRF token. Only the message is looked at, which is none here.
     const worker = await send("/api/worker/poll", {
       method,
       authorization,
       origin: null,
     });
-    expect(worker.status).toBe(404);
+    expect(worker.status).toBe(method === "GET" ? 404 : 400);
   }
 });
 

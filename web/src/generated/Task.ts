@@ -14,6 +14,10 @@ export type Task =
       job_id: number;
       units: Array<SourceUnit>;
       rehash: boolean;
+      /**
+       * To go on with a deletion of the originals that started: some may be gone already.
+       */
+      release_started: boolean;
     }
   | {
       kind: "clean_source";
