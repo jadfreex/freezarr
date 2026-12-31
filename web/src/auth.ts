@@ -16,11 +16,18 @@ export const CSRF_MS = 3600_000;
 export const CSRF_FIELD = "_csrf";
 
 export interface Session {
-  /** The SHA-256 of the identifier: all that the database keeps of it. */
+  /** All that the database keeps of the identifier, see `keptOf`. */
   hash: string;
 }
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest();
+
+/**
+ * An HMAC of the identifier, keyed with `PASSWORD_HASH`: with another password no session
+ * is found.
+ */
+const keptOf = (id: string, passwordHash: string) =>
+  createHmac("sha256", passwordHash).update(id).digest("hex");
 
 const cookie = (value: string, maxAge: number) =>
   new Bun.Cookie(COOKIE, value, {
@@ -32,11 +39,15 @@ const cookie = (value: string, maxAge: number) =>
   }).serialize();
 
 /** Starts a session and returns the `Set-Cookie` that gives it to the browser. */
-export function createSession(db: Database, now: number): string {
+export function createSession(
+  db: Database,
+  passwordHash: string,
+  now: number,
+): string {
   const id = randomBytes(32).toString("base64url");
   db.query("DELETE FROM sessions WHERE expires_at <= ?").run(now);
   db.query("INSERT INTO sessions (hash, expires_at) VALUES (?, ?)").run(
-    sha256(id).toString("hex"),
+    keptOf(id, passwordHash),
     now + SESSION_SECONDS * 1000,
   );
   return cookie(id, SESSION_SECONDS);
@@ -44,12 +55,13 @@ export function createSession(db: Database, now: number): string {
 
 export function findSession(
   db: Database,
+  passwordHash: string,
   request: Request,
   now: number,
 ): Session | null {
   const id = new Bun.CookieMap(request.headers.get("cookie") ?? "").get(COOKIE);
   if (!id) return null;
-  const hash = sha256(id).toString("hex");
+  const hash = keptOf(id, passwordHash);
   const found = db
     .query("SELECT 1 FROM sessions WHERE hash = ? AND expires_at > ?")
     .get(hash, now);

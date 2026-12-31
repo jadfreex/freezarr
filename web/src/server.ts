@@ -123,7 +123,7 @@ export function routes(deps: Deps): Routes {
       GET: {
         access: "public",
         handle: (request) =>
-          findSession(db, request, now())
+          findSession(db, config.passwordHash, request, now())
             ? redirect("/")
             : page(loginPage(false)),
       },
@@ -139,9 +139,9 @@ export function routes(deps: Deps): Routes {
             return page(loginPage(true), 401);
           }
           // The session that the browser had, if any, ends here.
-          const old = findSession(db, request, now());
+          const old = findSession(db, config.passwordHash, request, now());
           if (old) endSession(db, old);
-          return redirect("/", createSession(db, now()));
+          return redirect("/", createSession(db, config.passwordHash, now()));
         },
       },
     },
@@ -235,7 +235,7 @@ async function answer(
     return form === null ? tooLarge() : route.handle(request, form);
   }
   // All that is left is for a session, what has no route too.
-  const session = findSession(db, request, now());
+  const session = findSession(db, config.passwordHash, request, now());
   if (session === null) return redirect("/login");
   if (route === undefined) return page(problemPage(texts.notFound), 404);
   const form = await readForm(request);

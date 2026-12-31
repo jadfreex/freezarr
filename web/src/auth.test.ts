@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type { Database } from "bun:sqlite";
 
 import {
@@ -15,6 +15,8 @@ import { openDatabase } from "./db";
 
 const DAY = 24 * 3600_000;
 const secret = "s".repeat(32);
+/** Stands for `PASSWORD_HASH`: sessions only take it as a key. */
+const password = "the hash of a password";
 
 let db: Database;
 beforeEach(() => {
@@ -30,7 +32,7 @@ const after = (setCookie: string) =>
   request({ cookie: setCookie.split(";")[0] ?? "" });
 
 test("the cookie is for this origin only, out of reach of scripts, for 30 days", () => {
-  const set = createSession(db, 0);
+  const set = createSession(db, password, 0);
   const [first, ...attributes] = set.split("; ");
   expect(first).toMatch(/^__Host-freezarr=[A-Za-z0-9_-]{43}$/);
   expect(attributes.sort()).toEqual([
@@ -40,36 +42,48 @@ test("the cookie is for this origin only, out of reach of scripts, for 30 days",
     "SameSite=Strict",
     "Secure",
   ]);
-  // The database has its SHA-256, not the identifier.
+  // The database has an HMAC of the identifier, keyed with the hash of the password.
   const id = first?.split("=")[1] ?? "";
   expect(db.query("SELECT * FROM sessions").all()).toEqual([
     {
-      hash: createHash("sha256").update(id).digest("hex"),
+      hash: createHmac("sha256", password).update(id).digest("hex"),
       expires_at: 30 * DAY,
     },
   ]);
 });
 
 test("a session lasts 30 days and ends when it is closed", () => {
-  const browser = after(createSession(db, 0));
-  const other = after(createSession(db, 0));
-  expect(findSession(db, browser, 30 * DAY - 1)).not.toBeNull();
-  expect(findSession(db, browser, 30 * DAY)).toBeNull();
+  const browser = after(createSession(db, password, 0));
+  const other = after(createSession(db, password, 0));
+  const find = (request: Request, now: number) =>
+    findSession(db, password, request, now);
+  expect(find(browser, 30 * DAY - 1)).not.toBeNull();
+  expect(find(browser, 30 * DAY)).toBeNull();
 
-  const session = findSession(db, browser, 0);
+  const session = find(browser, 0);
   if (session === null) throw new Error("no session");
   const cleared = endSession(db, session);
   expect(cleared).toStartWith("__Host-freezarr=; Path=/; Max-Age=0; Secure");
-  expect(findSession(db, browser, 0)).toBeNull();
-  expect(findSession(db, other, 0)).not.toBeNull();
+  expect(find(browser, 0)).toBeNull();
+  expect(find(other, 0)).not.toBeNull();
 
   // Those that expired go away with the next one.
-  createSession(db, 31 * DAY);
+  createSession(db, password, 31 * DAY);
   expect(db.query("SELECT * FROM sessions").all()).toHaveLength(1);
 });
 
+test("changing the password ends every session", () => {
+  const browsers = [0, 1].map(() => after(createSession(db, password, 0)));
+  for (const browser of browsers) {
+    expect(findSession(db, password, browser, 0)).not.toBeNull();
+    expect(findSession(db, "another hash", browser, 0)).toBeNull();
+    // With the same one it goes on.
+    expect(findSession(db, password, browser, 0)).not.toBeNull();
+  }
+});
+
 test("a cookie that is not a session is none", () => {
-  createSession(db, 0);
+  createSession(db, password, 0);
   for (const cookie of [
     "",
     "__Host-freezarr=",
@@ -78,9 +92,9 @@ test("a cookie that is not a session is none", () => {
     "freezarr=nothing",
     ";;;=;",
   ]) {
-    expect(findSession(db, request({ cookie }), 0)).toBeNull();
+    expect(findSession(db, password, request({ cookie }), 0)).toBeNull();
   }
-  expect(findSession(db, request({}), 0)).toBeNull();
+  expect(findSession(db, password, request({}), 0)).toBeNull();
 });
 
 test("a CSRF token is good for its session and its secret only", () => {
@@ -116,7 +130,7 @@ test("the worker is told apart by its token alone", () => {
   ]) {
     expect(fromWorker(sent(wrong), token)).toBe(false);
   }
-  const browser = request({ cookie: createSession(db, 0).split(";")[0] ?? "" });
+  const browser = after(createSession(db, password, 0));
   expect(fromWorker(browser, token)).toBe(false);
 });
 

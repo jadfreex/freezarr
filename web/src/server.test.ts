@@ -186,6 +186,23 @@ test("the right password opens a session and the wrong one does not say why", as
   expect((await send("/", { cookie })).status).toBe(303);
 });
 
+test("a restart with another password hash ends the sessions", async () => {
+  const { cookie } = await signIn();
+  const start = async () => (await send("/", { cookie })).status;
+  // With the same one, a restart keeps them.
+  listen();
+  expect(await start()).toBe(200);
+  // Hashing the same password again gives another hash, and ends them too.
+  const passwordHash = await Bun.password.hash(PASSWORD, {
+    algorithm: "argon2id",
+    memoryCost: 8,
+    timeCost: 1,
+  });
+  listen({ config: { ...config, passwordHash } });
+  expect(await start()).toBe(303);
+  expect((await send("/login", { cookie })).status).toBe(200);
+});
+
 test("after five failures the right password waits too, with the same answer", async () => {
   const attempt = (password: string) => send("/login", { form: { password } });
   let failed = await attempt("wrong");
