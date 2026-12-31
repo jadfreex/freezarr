@@ -535,6 +535,17 @@ mod tests {
     }
 
     #[test]
+    fn looking_at_a_disk_that_is_taken_still_asks_for_its_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = init(dir.path()).unwrap();
+        let _held = Disk::open(dir.path(), &id).unwrap();
+        look(dir.path(), &id).unwrap();
+        assert_eq!(code(look(dir.path(), "another")), ErrorCode::DiskMissing);
+        fs::remove_file(dir.path().join(MARK)).unwrap();
+        assert_eq!(code(look(dir.path(), &id)), ErrorCode::DiskMissing);
+    }
+
+    #[test]
     fn only_the_configured_disk_passes() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().join("disk");

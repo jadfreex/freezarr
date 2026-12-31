@@ -328,6 +328,8 @@ impl<'a> Engine<'a> {
         if !same_files(&library_files(self.library, unit)?, &files) {
             return Err(changed("the unit changed while it was being copied"));
         }
+        // Verifying the last file may have taken long: a cancel heard meanwhile stops here.
+        self.watch.moved(0)?;
         // Only now, with all of them verified, does any file take its name: a copy that is cut
         // or given up before this leaves temporaries alone, which the next one makes again.
         for ((file, path, temp, _), action) in planned.iter().zip(&actions) {
@@ -614,17 +616,28 @@ impl<'a> Engine<'a> {
     /// Whether originals and copies are still as they were copied, before the originals are
     /// deleted. With `rehash`, the copies are read again. With `release_started`,
     /// some of the originals may be gone already. Deletes nothing.
+    ///
+    /// Returns when the last look at the originals began: what it says of them is no newer
+    /// than that.
     pub fn recheck_source(
         &mut self,
         units: &[SourceUnit],
         rehash: bool,
         release_started: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<SystemTime, Failure> {
         for unit in units {
             let result = self.recheck_unit(unit, rehash, release_started);
             self.blame_disk(result)?;
         }
-        Ok(())
+        // What was checked before a wait is not good after it: a file or the machine may
+        // have kept this waiting. All is looked at once more, waiting for nothing.
+        let looked = SystemTime::now();
+        self.watch.phase(Phase::Listing);
+        for unit in units {
+            let result = self.compare_source(unit, release_started);
+            self.blame_disk(result)?;
+        }
+        Ok(looked)
     }
 
     fn recheck_unit(
@@ -636,8 +649,32 @@ impl<'a> Engine<'a> {
         let unit = &source.unit;
         require_unit(unit)?;
         self.disk.check()?;
-        let manifest = recorded(self.disk, unit)?;
         self.watch.next(Phase::Listing, unit.as_str())?;
+        let records = self.compare_source(source, release_started)?;
+        if rehash {
+            for record in records {
+                self.disk.check()?;
+                let path = format!("{}/{}", unit.as_str(), record.path.as_str());
+                self.watch.next(Phase::Verifying, &path)?;
+                if self.disk.hash(&path)? != record.sha256 {
+                    return Err(changed("the copy has another content now").at(&path));
+                }
+                self.watch.moved(record.size)?;
+            }
+        }
+        self.disk.check()
+    }
+
+    /// Compares without reading any content: the originals are those of the list, and the disk holds
+    /// each of them with its size. Returns their records.
+    fn compare_source(
+        &mut self,
+        source: &SourceUnit,
+        release_started: bool,
+    ) -> Result<Vec<ManifestFile>, Failure> {
+        let unit = &source.unit;
+        self.disk.check()?;
+        let manifest = recorded(self.disk, unit)?;
         let listing = library_files(self.library, unit)?;
         for now in &listing {
             let listed = source.files.iter().find(|f| f.path == now.path);
@@ -656,19 +693,13 @@ impl<'a> Engine<'a> {
                 unit.as_str()
             )));
         }
-        for file in &source.files {
-            let record = self.require_copy(&manifest, file)?;
-            if rehash {
-                self.disk.check()?;
-                let path = format!("{}/{}", unit.as_str(), record.path.as_str());
-                self.watch.next(Phase::Verifying, &path)?;
-                if self.disk.hash(&path)? != record.sha256 {
-                    return Err(changed("the copy has another content now").at(&path));
-                }
-                self.watch.moved(record.size)?;
-            }
-        }
-        self.disk.check()
+        let records = source
+            .files
+            .iter()
+            .map(|file| self.require_copy(&manifest, file).cloned())
+            .collect::<Result<_, _>>()?;
+        self.disk.check()?;
+        Ok(records)
     }
 
     /// The record of a file of the list, whose copy is on the disk with its size.
