@@ -1,11 +1,16 @@
 // The throwaway world of the end-to-end test: Sonarr, Radarr, Jellyfin, qBittorrent and Caddy in
-// containers, and the web, the worker and its agent run from the code. Everything lives in one
-// folder of /var/tmp, and what was made is removed by name on the way out.
+// containers. The web, the worker and its agent run from the code or, with `packaged`,
+// as they are installed: the image with the example of Compose, the release binary, and the agent
+// behind SSH. Everything lives in one folder of /var/tmp, and what was made is removed by name on
+// the way out.
 
 import { createHash, randomBytes } from "node:crypto";
 import {
+  appendFileSync,
+  chmodSync,
   closeSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -18,7 +23,7 @@ import {
 import { join } from "node:path";
 
 export const ROOT = join(import.meta.dir, "../..");
-const WORKER = join(ROOT, "worker/target/debug/freezarr-worker");
+const WEB_IMAGE = "freezarr-web:0.1.0";
 export const LABEL = "freezarr-e2e";
 
 const IMAGES = {
@@ -86,19 +91,38 @@ export class World {
   qbKey = "";
   readonly qbPassword = secret();
   qbCookie = "";
-  ports = { web: 0, caddy: 0, qb: 0, sonarr: 0, radarr: 0, jellyfin: 0 };
+  ports = { web: 0, caddy: 0, qb: 0, sonarr: 0, radarr: 0, jellyfin: 0, ssh: 0 };
   private env: Record<string, string> = {};
   private processes = new Map<string, ReturnType<typeof Bun.spawn>>();
   private containers: string[] = [];
   private network = false;
+  private composed = false;
   /** Commands in flight, which the way out waits for. */
   private running = new Set<Promise<unknown>>();
   private closing = false;
+  private readonly binary: string;
+
+  constructor(readonly packaged = false) {
+    const build = packaged ? "release" : "debug";
+    this.binary = join(ROOT, "worker/target", build, "freezarr-worker");
+  }
 
   media = () => join(this.dir, "media");
   disk = () => join(this.dir, "disk");
   log = (name: string) => join(this.dir, `${name}.log`);
   name = (app: string) => `${this.id}-${app}`;
+
+  /** Where the web is asked: with what was packaged, only its proxy reaches it. */
+  webUrl = () =>
+    this.packaged
+      ? `https://localhost:${this.ports.caddy}`
+      : `http://127.0.0.1:${this.ports.web}`;
+
+  private rootCertificate = () => join(this.dir, "caddy-root.crt");
+
+  /** What a request to the web needs: the CA of the test's Caddy. */
+  tls = (): object =>
+    this.packaged ? { tls: { ca: readFileSync(this.rootCertificate(), "utf8") } } : {};
 
   // Processes and containers.
 
@@ -109,7 +133,12 @@ export class World {
 
   async run(
     command: string[],
-    options: { cwd?: string; env?: Record<string, string> } = {},
+    options: {
+      cwd?: string;
+      env?: Record<string, string>;
+      /** The whole environment, instead of this one with `env`. */
+      only?: Record<string, string>;
+    } = {},
   ): Promise<string> {
     this.alive();
     const child = Bun.spawn(command, {
@@ -117,7 +146,7 @@ export class World {
       stdout: "pipe",
       stderr: "pipe",
       ...(options.cwd !== undefined && { cwd: options.cwd }),
-      env: { ...process.env, ...options.env },
+      env: options.only ?? { ...process.env, ...options.env },
     });
     const done = Promise.all([
       new Response(child.stdout).text(),
@@ -133,7 +162,12 @@ export class World {
     return out + err;
   }
 
-  private async container(app: string, args: string[], image: string) {
+  private async container(
+    app: string,
+    args: string[],
+    image: string,
+    command: string[] = [],
+  ) {
     const name = this.name(app);
     this.containers.push(name);
     await this.run([
@@ -146,6 +180,7 @@ export class World {
       LABEL,
       ...args,
       image,
+      ...command,
     ]);
   }
 
@@ -187,22 +222,124 @@ export class World {
 
   // The web and the worker.
 
+  /** Starts the web, on a new database if `data` is one that it did not have. */
   async startWeb(data = "data") {
-    await this.kill("web");
-    this.spawn("web", ["bun", "web/src/server.ts"], {
+    if (!this.packaged) {
+      await this.kill("web");
+      this.spawn("web", ["bun", "web/src/server.ts"], {
+        ...this.env,
+        DATA_DIR: join(this.dir, data),
+      });
+      await this.webAnswers();
+      return;
+    }
+    if (this.composed) {
+      await this.keepWebLog();
+      // With its volume: the database is new.
+      await this.compose("down", "--volumes");
+    }
+    this.composed = true;
+    await this.compose("up", "--detach");
+    // The first time, Caddy and its CA do not exist yet: the setup waits after them.
+    if (existsSync(this.rootCertificate())) await this.webAnswers();
+  }
+
+  webAnswers = () =>
+    until("the web", async () =>
+      (await fetch(`${this.webUrl()}/healthz`, this.tls())).ok,
+    );
+
+  /** `docker compose` on the example and the file of the test, without the variables of here. */
+  compose(...args: string[]): Promise<string> {
+    const kept = Object.entries(process.env).filter(([name]) =>
+      /^(PATH|HOME|XDG_\w+|DOCKER_\w+)$/.test(name),
+    );
+    return this.run(
+      [
+        "docker",
+        "compose",
+        "--project-name",
+        this.id,
+        "--env-file",
+        join(this.dir, "compose.env"),
+        "--file",
+        join(ROOT, "deploy/compose.example.yml"),
+        "--file",
+        join(this.dir, "compose.e2e.yml"),
+        ...args,
+      ],
+      { only: Object.fromEntries(kept) as Record<string, string> },
+    );
+  }
+
+  /** Adds what the container of the web has logged to the log of the web. */
+  async keepWebLog() {
+    appendFileSync(
+      this.log("web"),
+      await this.compose("logs", "--no-color", "--no-log-prefix", "web"),
+    );
+  }
+
+  private writeCompose() {
+    const env = {
       ...this.env,
-      DATA_DIR: join(this.dir, data),
-    });
-    await until("the web", async () =>
-      (await fetch(`http://127.0.0.1:${this.ports.web}/healthz`)).ok,
+      PASSWORD_HASH_PATH: join(this.dir, "password_hash"),
+    };
+    writeFileSync(env.PASSWORD_HASH_PATH, this.env["PASSWORD_HASH"]!);
+    // The folder of the test is closed to others; the user of the image has to read the file.
+    chmodSync(env.PASSWORD_HASH_PATH, 0o644);
+    const lines = Object.entries(env)
+      .filter(([name]) => name !== "PASSWORD_HASH")
+      .map(([name, value]) => `${name}=${value}\n`);
+    writeFileSync(join(this.dir, "compose.env"), lines.join(""), { mode: 0o600 });
+    // It joins the web to the network of the test. The labels are for the clean-up.
+    writeFileSync(
+      join(this.dir, "compose.e2e.yml"),
+      `services:
+  web:
+    labels: ["${LABEL}"]
+volumes:
+  data:
+    labels: ["${LABEL}"]
+networks:
+  apps:
+    name: ${this.id}
+`,
     );
   }
 
   /** While it is there, the worker is busy, if it was started to look at it. */
   busy = () => join(this.dir, "busy");
 
+  /** `library.command`: the agent of here or, packaged, the SSH of the example of the worker. */
+  private libraryCommand(): string[] {
+    if (!this.packaged) {
+      return [this.binary, "agent", "--root", this.media()];
+    }
+    const example = readFileSync(join(ROOT, "deploy/worker.example.toml"), "utf8");
+    const { command } = (Bun.TOML.parse(example) as any).library;
+    const own = new Map([
+      ["/home/user/.ssh/id_freezarr", [join(this.dir, "ssh/id_freezarr")]],
+      [
+        "user@library-host",
+        [
+          "-p",
+          String(this.ports.ssh),
+          "-o",
+          `UserKnownHostsFile=${join(this.dir, "ssh/known_hosts")}`,
+          "lib@127.0.0.1",
+        ],
+      ],
+    ]);
+    const replaced = (command as string[]).filter((part) => own.has(part));
+    if (replaced.length !== own.size) {
+      throw new Fatal("the command of worker.example.toml is not the one expected");
+    }
+    return (command as string[]).flatMap((part) => own.get(part) ?? [part]);
+  }
+
   private workerConfig(bandwidth: number, disk = "", idle: string[][] = []) {
-    const command = [WORKER, "agent", "--root", this.media()];
+    const command = this.libraryCommand();
     writeFileSync(
       join(this.dir, "worker.toml"),
       `[library]
@@ -215,7 +352,7 @@ min_free_gib = 1
 [library_limits]
 min_free_gib = 1
 [web]
-url = "http://127.0.0.1:${this.ports.web}"
+url = "${this.webUrl()}"
 token_file = ${JSON.stringify(join(this.dir, "token"))}
 poll_seconds = 1
 [busy]
@@ -228,11 +365,14 @@ inhibit_sleep = false
 
   private diskId = "";
 
-  async startWorker(bandwidth = 0, idle: string[][] = []) {
+  /** `trusting`: whether the packaged worker is told of the CA of the web. */
+  async startWorker(bandwidth = 0, idle: string[][] = [], trusting = true) {
     await this.kill("worker");
     this.workerConfig(bandwidth, this.diskId, idle);
     const config = join(this.dir, "worker.toml");
-    this.spawn("worker", [WORKER, "--config", config, "daemon"], {});
+    const env: Record<string, string> =
+      this.packaged && trusting ? { SSL_CERT_FILE: this.rootCertificate() } : {};
+    this.spawn("worker", [this.binary, "--config", config, "daemon"], env);
   }
 
   // The apps.
@@ -596,6 +736,72 @@ inhibit_sleep = false
     }
   }
 
+  /** The library behind SSH: the media folder and the release binary, in a container. */
+  private async startSshd() {
+    const image =
+      "freezarr-sshd:" +
+      createHash("sha256")
+        .update(readFileSync(join(import.meta.dir, "sshd.Dockerfile")))
+        .digest("hex")
+        .slice(0, 12);
+    try {
+      await this.run(["docker", "image", "inspect", image]);
+    } catch {
+      await this.run([
+        "docker",
+        "build",
+        "-t",
+        image,
+        "-f",
+        join(import.meta.dir, "sshd.Dockerfile"),
+        import.meta.dir,
+      ]);
+    }
+    const [mine, theirs] = [join(this.dir, "ssh"), join(this.dir, "sshd")];
+    mkdirSync(mine, { mode: 0o700 });
+    mkdirSync(theirs);
+    for (const file of [join(mine, "id_freezarr"), join(theirs, "host_key")]) {
+      await this.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "freezarr", "-f", file]);
+    }
+    const key = (file: string) => readFileSync(file, "utf8").trim();
+    // The line of docs/install.md.
+    writeFileSync(
+      join(theirs, "authorized_keys"),
+      `restrict,command="/usr/local/bin/freezarr-worker agent --root /srv/media" ${key(join(mine, "id_freezarr.pub"))}\n`,
+    );
+    this.ports.ssh = this.free();
+    const [type, host] = key(join(theirs, "host_key.pub")).split(" ");
+    writeFileSync(
+      join(mine, "known_hosts"),
+      `[127.0.0.1]:${this.ports.ssh} ${type} ${host}\n`,
+    );
+    cpSync(this.binary, join(theirs, "freezarr-worker"));
+    cpSync(join(import.meta.dir, "ssh-serve.sh"), join(theirs, "serve.sh"));
+    await this.container(
+      "sshd",
+      [
+        "--init",
+        "--network",
+        this.id,
+        "-p",
+        `127.0.0.1:${this.ports.ssh}:22`,
+        "-v",
+        `${theirs}:/keys:ro,z`,
+        "-v",
+        `${join(theirs, "freezarr-worker")}:/usr/local/bin/freezarr-worker:ro,z`,
+        "-v",
+        `${this.media()}:/srv/media:z`,
+      ],
+      image,
+      ["sh", "/keys/serve.sh", String(uid), String(gid)],
+    );
+    await until("sshd to answer", () =>
+      this.run(["ssh-keyscan", "-p", String(this.ports.ssh), "127.0.0.1"]).then(
+        (said) => said.includes("ssh-ed25519"),
+      ),
+    );
+  }
+
   private async startWebAndWorker() {
     const token = secret();
     const session = secret();
@@ -603,7 +809,11 @@ inhibit_sleep = false
     writeFileSync(join(this.dir, "token"), token, { mode: 0o600 });
     this.ports.web = this.free();
     this.ports.caddy = this.free();
-    const at = (port: number) => `http://127.0.0.1:${port}`;
+    // Packaged, the web is in the network of the apps and asks them by their names.
+    const at = (app: string, inside: number, port: number) =>
+      this.packaged
+        ? `http://${this.name(app)}:${inside}`
+        : `http://127.0.0.1:${port}`;
     this.env = {
       PUBLIC_URL: `https://localhost:${this.ports.caddy}`,
       PASSWORD_HASH: await Bun.password.hash(this.password, {
@@ -613,15 +823,16 @@ inhibit_sleep = false
       WORKER_TOKEN: token,
       LIBRARY_PREFIX: "/data/media",
       PORT: String(this.ports.web),
-      SONARR_URL: at(this.ports.sonarr),
+      SONARR_URL: at("sonarr", 8989, this.ports.sonarr),
       SONARR_API_KEY: this.keys.sonarr,
-      RADARR_URL: at(this.ports.radarr),
+      RADARR_URL: at("radarr", 7878, this.ports.radarr),
       RADARR_API_KEY: this.keys.radarr,
-      JELLYFIN_URL: at(this.ports.jellyfin),
+      JELLYFIN_URL: at("jellyfin", 8096, this.ports.jellyfin),
       JELLYFIN_API_KEY: this.jellyfinKey,
-      QBITTORRENT_URL: at(this.ports.qb),
+      QBITTORRENT_URL: at("qbittorrent", this.ports.qb, this.ports.qb),
       QBITTORRENT_API_KEY: this.qbKey,
     };
+    if (this.packaged) this.writeCompose();
     await this.startWeb();
 
     const caddyfile = join(this.dir, "Caddyfile");
@@ -633,22 +844,39 @@ inhibit_sleep = false
   skip_install_trust
 }
 https://localhost:${this.ports.caddy} {
-  bind 127.0.0.1
+  ${this.packaged ? "" : "bind 127.0.0.1"}
   tls internal
-  reverse_proxy 127.0.0.1:${this.ports.web}
+  reverse_proxy ${this.packaged ? "web:8080" : `127.0.0.1:${this.ports.web}`}
 }
 `,
     );
+    // Packaged, it reaches the web by the network they share, as in an installation.
+    const network = this.packaged
+      ? ["--network", this.id, "-p", `127.0.0.1:${this.ports.caddy}:${this.ports.caddy}`]
+      : ["--network", "host"];
     await this.container(
       "caddy",
-      ["--network", "host", "-v", `${caddyfile}:/etc/caddy/Caddyfile:ro,z`],
+      [...network, "-v", `${caddyfile}:/etc/caddy/Caddyfile:ro,z`],
       IMAGES.caddy,
     );
+    if (this.packaged) {
+      await until("Caddy to make its CA", async () => {
+        await this.run([
+          "docker",
+          "cp",
+          `${this.name("caddy")}:/data/caddy/pki/authorities/local/root.crt`,
+          this.rootCertificate(),
+        ]);
+        return true;
+      });
+      await this.webAnswers();
+      await this.startSshd();
+    }
 
     mkdirSync(this.disk());
     this.workerConfig(0);
     const made = await this.run([
-      WORKER,
+      this.binary,
       "--config",
       join(this.dir, "worker.toml"),
       "init-disk",
@@ -724,7 +952,14 @@ https://localhost:${this.ports.caddy} {
         await this.run(["docker", "pull", "-q", image]);
       }
     }
-    await this.run([join(ROOT, "scripts/cargo.sh"), "build"]);
+    await this.run([
+      join(ROOT, "scripts/cargo.sh"),
+      "build",
+      ...(this.packaged ? ["--release"] : []),
+    ]);
+    if (this.packaged) {
+      await this.run(["docker", "build", "-t", WEB_IMAGE, join(ROOT, "web")]);
+    }
     await this.files();
     await this.playwright();
     await this.startApps();
@@ -751,6 +986,22 @@ https://localhost:${this.ports.caddy} {
     };
     for (const name of this.containers) {
       await quietly(["docker", "rm", "-f", "-v", name]);
+    }
+    if (this.composed) {
+      await quietly([
+        "docker",
+        "compose",
+        "--project-name",
+        this.id,
+        "--env-file",
+        join(this.dir, "compose.env"),
+        "--file",
+        join(ROOT, "deploy/compose.example.yml"),
+        "--file",
+        join(this.dir, "compose.e2e.yml"),
+        "down",
+        "--volumes",
+      ]);
     }
     if (this.network) await quietly(["docker", "network", "rm", this.id]);
     if (this.dir === "") return;
