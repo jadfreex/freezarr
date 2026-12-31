@@ -16,9 +16,25 @@ import {
   LoginThrottle,
   type Session,
 } from "./auth";
+import { realClock } from "./clock";
 import { type Config, ConfigError, loadConfig } from "./config";
 import { backup, openDatabase } from "./db";
 import type { Html } from "./html";
+import {
+  bringBack,
+  cancelJob,
+  confirmJob,
+  createArchive,
+  createDiscard,
+  createRestore,
+  type Outcome,
+  readDisk,
+  retryJob,
+} from "./jobs/actions";
+import { connectApps, type Context } from "./jobs/context";
+import { idOf, newJobForm } from "./jobs/forms";
+import { Runner } from "./jobs/runner";
+import { poll, progress, result } from "./jobs/worker-api";
 import {
   acceptedLanguage,
   isLanguage,
@@ -29,21 +45,34 @@ import {
 import { problemPage, type View, viewIn } from "./pages/layout";
 import { libraryPage } from "./pages/library";
 import { loginPage } from "./pages/login";
+import { phrase } from "./texts";
 
 export interface Deps {
   config: Config;
   db: Database;
+  /** What the jobs work with: the same for the routes and for their cycle. */
+  jobs?: Context;
   /** The three are for the tests. */
   now?: () => number;
   csrfLifetime?: number;
   log?: (line: string) => void;
 }
 
+export const jobsContext = (config: Config, db: Database): Context => ({
+  config,
+  db,
+  apps: connectApps(config),
+  clock: realClock,
+  log: console.error,
+});
+
 /** A form is the only body that a browser sends here. */
 const FORM_LIMIT = 16 * 1024;
 const WORKER_PREFIX = "/api/worker/";
 /** The longest body is the worker's, with every manifest of the disk. */
 const BODY_LIMIT = 16 * 1024 * 1024;
+/** How often the jobs are moved. */
+const CYCLE_MS = 5000;
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -124,10 +153,53 @@ function viewOf(deps: Deps, request: Request, session?: Session): View {
 const forbidden = (view: View) =>
   page(problemPage(view, view.texts.forbidden, view.texts.forbiddenWhy), 403);
 
+const badRequest = (view: View) =>
+  page(problemPage(view, view.texts.badRequest), 400);
+
+const notFound = (view: View) =>
+  page(problemPage(view, view.texts.notFound), 404);
+
+/** What became of something that was asked about a job. */
+function outcomePage(view: View, outcome: Outcome): Response {
+  if ("job" in outcome) return redirect(`/jobs/${outcome.job}`);
+  if ("unknown" in outcome) return notFound(view);
+  const why = phrase(view.language, view.format, outcome.refused);
+  return page(problemPage(view, view.texts.refused, why), outcome.status);
+}
+
 export function routes(deps: Deps): Routes {
   const { config, db, now = Date.now, log = console.log } = deps;
+  const jobs = deps.jobs ?? jobsContext(config, db);
   const throttle = new LoginThrottle(now);
   const stylesheet = Bun.file(join(import.meta.dir, "../public/app.css"));
+
+  /** A form about the job of the path. */
+  const aboutJob = (
+    act: (id: number, form: URLSearchParams) => Outcome | Promise<Outcome>,
+  ): { POST: Route } => ({
+    POST: {
+      access: "session",
+      async handle(session, form, request) {
+        const id = idOf(request.params["id"]);
+        const outcome =
+          id === null ? { unknown: true as const } : await act(id, form);
+        return outcomePage(viewOf(deps, request, session), outcome);
+      },
+    },
+  });
+
+  /** A message of the worker about one of its tasks. */
+  const aboutTask = (
+    take: typeof progress | typeof result,
+  ): { POST: Route } => ({
+    POST: {
+      access: "worker",
+      handle(request) {
+        const id = idOf(request.params["id"]);
+        return id === null ? plain(404, "not found") : take(jobs, request, id);
+      },
+    },
+  });
 
   return {
     "/": {
@@ -175,14 +247,51 @@ export function routes(deps: Deps): Routes {
         handle(_session, form, request) {
           const language = form.get("language");
           if (!isLanguage(language)) {
-            const view = viewOf(deps, request);
-            return page(problemPage(view, view.texts.badRequest), 400);
+            return badRequest(viewOf(deps, request));
           }
           saveLanguage(db, language);
           return redirect("/");
         },
       },
     },
+    "/jobs": {
+      POST: {
+        access: "session",
+        async handle(session, form, request) {
+          const view = viewOf(deps, request, session);
+          const asked = newJobForm(form);
+          if (asked === null) return badRequest(view);
+          if (asked.kind === "archive") {
+            const { media, appId, seasons } = asked;
+            const made = await createArchive(jobs, media, appId, seasons);
+            return outcomePage(view, made);
+          }
+          const create =
+            asked.kind === "restore" ? createRestore : createDiscard;
+          return outcomePage(view, await create(jobs, asked.units));
+        },
+      },
+    },
+    "/jobs/:id/confirm": aboutJob((id, form) =>
+      confirmJob(jobs, id, form.get("selection_hash") ?? ""),
+    ),
+    "/jobs/:id/cancel": aboutJob((id) => cancelJob(jobs, id)),
+    "/jobs/:id/retry": aboutJob((id) => retryJob(jobs, id)),
+    "/jobs/:id/bring-back": aboutJob((id) => bringBack(jobs, id)),
+    "/archived/read": {
+      POST: {
+        access: "session",
+        handle() {
+          readDisk(jobs);
+          return redirect("/archived");
+        },
+      },
+    },
+    "/api/worker/poll": {
+      POST: { access: "worker", handle: (request) => poll(jobs, request) },
+    },
+    "/api/worker/tasks/:id/progress": aboutTask(progress),
+    "/api/worker/tasks/:id/result": aboutTask(result),
     "/healthz": {
       GET: {
         access: "public",
@@ -272,10 +381,7 @@ async function answer(
   // All that is left is for a session, what has no route too.
   const session = findSession(db, config.passwordHash, request, now());
   if (session === null) return redirect("/login");
-  if (route === undefined) {
-    const view = viewOf(deps, request);
-    return page(problemPage(view, view.texts.notFound), 404);
-  }
+  if (route === undefined) return notFound(viewOf(deps, request));
   const form = await readForm(request);
   if (form === null) return tooLarge();
   if (
@@ -366,11 +472,20 @@ function main(): void {
   };
   daily();
   const timer = setInterval(daily, 3600_000);
-  const server = serve({ config, db }, { port: config.port });
+  const jobs = jobsContext(config, db);
+  const server = serve({ config, db, jobs }, { port: config.port });
   console.log(`freezarr: listening on port ${server.port}`);
+
+  const runner = new Runner(jobs);
+  const cycle = setInterval(() => {
+    runner.cycle().catch((error: Error) => {
+      console.error(`freezarr: cycle failed: ${error.message}`);
+    });
+  }, CYCLE_MS);
 
   const close = () => {
     clearInterval(timer);
+    clearInterval(cycle);
     server.stop(true);
     db.close();
     process.exit(0);
