@@ -1,0 +1,448 @@
+// The checks that protect the deletions, and the notices and failures around them. Every
+// test of a check fails if its check is taken out.
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+
+import { HASH } from "../../test/recorded";
+import { type House, house, type Options } from "../../test/house";
+import type { Code } from "../codes";
+import { confirmationOf } from "./confirmation";
+
+let home: House;
+beforeEach(async () => {
+  home = await house();
+});
+afterEach(() => home.stop());
+
+/** In place of the house of every test, one with its own settings. */
+async function another(options: Options) {
+  home.stop();
+  home = await house(options);
+}
+
+const MOVIE = "movies/Invented Movie (2003)";
+const VIDEO = `${MOVIE}/Invented Movie (2003).mkv`;
+const SHOW = "tv/Example Show (2001)";
+const SEASON = `${SHOW}/Season 01`;
+
+const paths = () => [...home.world.library.keys()].sort();
+const deletions = () =>
+  home.world.requests.filter((r) => r.includes(" DELETE "));
+const given = (kind: string) =>
+  home.worker.tasks.filter((t) => t.kind === kind);
+const confirmation = (id: number) => confirmationOf(home.db, id)!;
+const confirm = (id: number, hash: string) =>
+  home.post(`/jobs/${id}/confirm`, [["selection_hash", hash]]);
+
+/** A movie whose archive is waiting to be confirmed. */
+async function asked() {
+  const movie = home.world.addMovie();
+  const id = await home.archiveMovie(movie.id);
+  await home.until(id, "awaiting_confirmation");
+  return { movie, id };
+}
+
+/** Season 1 archived, brought back, and its copy waiting to be confirmed away. */
+async function broughtBack() {
+  const series = home.world.addSeries();
+  await home.finish(await home.archiveSeasons(series.id, 1));
+  const id = await home.ofUnits("restore", SEASON);
+  return { series, id };
+}
+
+describe("nothing is deleted without a confirmation of the list there is", () => {
+  test("another list is not confirmed", async () => {
+    const { id } = await asked();
+    for (const hash of ["", "0".repeat(64)]) {
+      const answer = await confirm(id, hash);
+      expect(answer.status).toBe(409);
+      expect(answer.text).toContain("changed");
+    }
+    for (let i = 0; i < 20; i++) await home.tick();
+    expect(home.job(id).state).toBe("awaiting_confirmation");
+    expect(deletions()).toEqual([]);
+    expect(paths()).toHaveLength(2);
+  });
+
+  test("nor a list that is not the one that was shown", async () => {
+    const { id } = await asked();
+    const { selectionHash } = confirmation(id);
+    home.db.run("UPDATE job_files SET size = size + 1 WHERE tracked = 0");
+    expect((await confirm(id, selectionHash)).status).toBe(409);
+  });
+
+  test("a list that changes after confirming it is asked about again", async () => {
+    const { id } = await asked();
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, "releasing");
+    home.db.run("UPDATE job_files SET sha256 = 'other' WHERE tracked = 0");
+    await home.tick();
+    expect([home.job(id).state, home.job(id).attempt]).not.toEqual([
+      "releasing",
+      1,
+    ]);
+    expect(home.job(id).confirmedHash).toBeNull();
+    expect(home.job(id).releaseStartedAt).toBeNull();
+    expect(deletions()).toEqual([]);
+    expect(paths()).toHaveLength(2);
+  });
+
+  test("the same for the deletion of a copy", async () => {
+    const { id } = await broughtBack();
+    await home.until(id, "awaiting_confirmation");
+    await confirm(id, confirmation(id).selectionHash);
+    home.db.run(`UPDATE job_files SET size = size + 1 WHERE job_id = ${id}`);
+    await home.tick();
+    expect(home.job(id).attempt).toBe(2);
+    expect(given("delete_archive")).toEqual([]);
+    expect(home.world.disk.has(SEASON)).toBe(true);
+  });
+});
+
+describe("a copy that was verified long ago is read again", () => {
+  const DAY = 24 * 3600_000;
+
+  test.each([
+    ["at once", 0, false],
+    ["a day later", DAY, true],
+  ])("before the originals are deleted, %s", async (_when, later, rehash) => {
+    const { id } = await asked();
+    home.world.now += later;
+    await home.finish(id);
+    expect(given("recheck_source")).toMatchObject([{ rehash }]);
+  });
+
+  test.each([
+    ["at once", 0, false],
+    ["a day later", DAY, true],
+  ])("and before a copy is deleted, %s", async (_when, later, rehash) => {
+    const { id } = await broughtBack();
+    await home.until(id, "awaiting_confirmation");
+    home.world.now += later;
+    await home.finish(id);
+    expect(given("delete_archive")).toMatchObject([{ rehash }]);
+  });
+});
+
+describe("a video is deleted only through its app", () => {
+  test("if it stays there, nothing else is deleted", async () => {
+    const { id } = await asked();
+    home.world.deletes = false;
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, "failed");
+    expect(home.job(id).error).toEqual({
+      code: "release_left",
+      data: { files: [VIDEO] },
+    });
+    expect(given("clean_source")).toEqual([]);
+    expect(paths()).toHaveLength(2);
+    // Once Radarr does its part, trying again ends it.
+    home.world.deletes = true;
+    await home.ask(`/jobs/${id}/retry`);
+    await home.until(id, "done");
+  });
+
+  test("a video that is not listed stops the job", async () => {
+    const movie = home.world.addMovie();
+    movie.file = { id: home.world.next(), path: `${MOVIE}/elsewhere.mkv` };
+    home.world.write(movie.file.path, "there", 10);
+    const id = await home.archiveMovie(movie.id);
+    await home.until(id, "inspecting");
+    await home.runner.cycle();
+    const task = (await home.worker.poll())!;
+    home.world.library.delete(movie.file.path);
+    await home.worker.answer(task);
+    await home.until(id, "failed");
+    expect(home.job(id).error?.code).toBe("videos_not_listed");
+  });
+});
+
+describe("the start of the release is saved before anything is deleted", () => {
+  test("also if the web dies right after the first deletion", async () => {
+    let cut = false;
+    await another({
+      wrap: (apps) => ({
+        ...apps,
+        sonarr: apps.sonarr && {
+          ...apps.sonarr,
+          async deleteEpisodeFiles(ids) {
+            await apps.sonarr!.deleteEpisodeFiles(ids);
+            cut = true;
+            home.die();
+            await new Promise(() => {});
+          },
+        },
+      }),
+    });
+    const series = home.world.addSeries();
+    const watched = series.episodes.map((e) => e.monitored);
+    const id = await home.archiveSeasons(series.id, 1);
+    let saved: unknown;
+    home.world.deleting = () => {
+      saved = home.db
+        .query("SELECT release_started_at AS at FROM jobs WHERE id = ?")
+        .get(id);
+    };
+    await home.confirm(id);
+    await home.until(id, () => cut);
+    expect(saved).toEqual({ at: expect.any(Number) });
+    const { releaseStartedAt, state } = home.job(id);
+    expect([state, releaseStartedAt]).toEqual([
+      "releasing",
+      (saved as { at: number }).at,
+    ]);
+    expect((await home.post(`/jobs/${id}/cancel`)).status).toBe(409);
+
+    await home.until(id, "done");
+    expect(home.job(id).releaseStartedAt).toBe(releaseStartedAt);
+    // The monitoring that was saved is that of before, not the one that was already changed.
+    const { manifest } = home.world.disk.get(SEASON)!;
+    expect(manifest.monitoring).toEqual({
+      unit: true,
+      episodes: [
+        { season: 1, episode: 1, monitored: watched[0]! },
+        { season: 1, episode: 2, monitored: watched[1]! },
+      ],
+    });
+  });
+});
+
+describe("a copy goes only once every video is back and recognized", () => {
+  /** The restore has read the disk and is about to ask. */
+  async function reading() {
+    const found = await broughtBack();
+    await home.until(found.id, "checking_library");
+    return found;
+  }
+  const refused = async (id: number, code: Code) => {
+    await home.until(id, "failed");
+    expect(home.job(id).error?.code).toBe(code);
+    expect(confirmationOf(home.db, id)).toBeNull();
+    expect(given("delete_archive")).toEqual([]);
+    expect(home.world.disk.has(SEASON)).toBe(true);
+  };
+
+  test("a video that the app does not recognize", async () => {
+    const { series, id } = await reading();
+    series.files = series.files.filter((f) => !f.path.endsWith("S01E02.mkv"));
+    await refused(id, "not_recognized");
+  });
+
+  test("a video that is not as it was copied", async () => {
+    const { id } = await reading();
+    home.world.write(`${SEASON}/S01E02.mkv`, "other", 2_000_000_000);
+    await refused(id, "videos_changed");
+  });
+
+  test("what the worker refuses is asked again, and not for ever", async () => {
+    const { id } = await broughtBack();
+    await home.until(id, "awaiting_confirmation");
+    // The worker sees something that the web does not: it refuses the very same list.
+    home.worker.fails.set("delete_archive", {
+      code: "changed",
+      retryable: false,
+    });
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, "failed");
+    expect(home.job(id).error).toMatchObject({
+      code: "worker_failed",
+      data: { error: "changed" },
+    });
+    expect(home.job(id).attempt).toBe(2);
+    expect(home.codes(id)).toContain("invalidated");
+    expect(given("delete_archive")).toHaveLength(1);
+    expect(home.world.disk.has(SEASON)).toBe(true);
+  });
+});
+
+describe("nothing is archived while a download or a torrent uses it", () => {
+  test.each(["confirmed", "asked"])(
+    "a download that appears once it is %s",
+    async (when) => {
+      const { movie, id } = await asked();
+      const queued = { app: "radarr" as const, id: movie.id, season: null };
+      if (when === "asked") home.world.queue.push(queued);
+      await confirm(id, confirmation(id).selectionHash);
+      if (when === "confirmed") home.world.queue.push(queued);
+      await home.until(id, (job) => job.waitReason === "download_in_progress");
+      for (let i = 0; i < 40; i++) await home.tick();
+      expect(home.job(id).state).toBe("rechecking");
+      expect(deletions()).toEqual([]);
+      home.world.queue = [];
+      await home.until(id, "done");
+    },
+  );
+
+  test("a torrent that seeds the video keeps it", async () => {
+    const movie = home.world.addMovie();
+    home.world.library.get(VIDEO)!.nlink = 2;
+    home.world.history.push({
+      app: "radarr",
+      id: movie.id,
+      season: null,
+      path: VIDEO,
+      downloadId: HASH,
+      at: 1,
+    });
+    home.world.torrents.set(HASH.toLowerCase(), "uploading");
+    const id = await home.archiveMovie(movie.id);
+    for (let i = 0; i < 300; i++) await home.tick();
+    expect(home.job(id).waitReason).toBe("seeding");
+    expect(given("archive_copy")).toEqual([]);
+    expect(deletions()).toEqual([]);
+  });
+});
+
+describe("notices", () => {
+  test("a failure is told once, and again if it fails after a retry", async () => {
+    const { id } = await asked();
+    // After the first deletion, so that the retry goes on where it was.
+    home.world.deleting = () => {
+      home.world.fault = (app) => (app === "radarr" ? 401 : undefined);
+    };
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, "failed");
+    expect(home.job(id).releaseStartedAt).not.toBeNull();
+    for (let i = 0; i < 30; i++) await home.tick();
+    // The confirmation and the failure.
+    expect(home.world.sent).toHaveLength(2);
+    expect(failures()).toEqual([1]);
+
+    await home.ask(`/jobs/${id}/retry`);
+    await home.until(id, "failed");
+    for (let i = 0; i < 30; i++) await home.tick();
+    expect(failures()).toEqual([1, 2]);
+    expect(home.world.sent).toHaveLength(3);
+
+    home.world.fault = () => undefined;
+    await home.ask(`/jobs/${id}/retry`);
+    await home.until(id, "done");
+
+    function failures() {
+      return home.db
+        .query(
+          "SELECT attempt FROM notifications WHERE job_id = ? AND kind = 'failed' ORDER BY attempt",
+        )
+        .all(id)
+        .map((row) => (row as { attempt: number }).attempt);
+    }
+  });
+
+  test("a Telegram that does not answer stops nothing", async () => {
+    home.world.fault = (app) => (app === "telegram" ? 500 : undefined);
+    const { id } = await asked();
+    await home.finish(id);
+    expect(home.logs.join()).toContain("telegram");
+    expect(home.logs.join()).not.toContain("made-up");
+  });
+});
+
+describe("Jellyfin", () => {
+  const warned = (id: number) => confirmation(id).warnings.map((w) => w.code);
+
+  test("with its prefix wrong, the confirmation says so", async () => {
+    await another({ env: { JELLYFIN_PREFIX: "/elsewhere" } });
+    const { id } = await asked();
+    expect(warned(id)).toEqual(["jellyfin_not_shown"]);
+    expect(home.job(id).jellyfinSeen).toBe(0);
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, "checking_library");
+    const before = home.world.now;
+    await home.until(id, "done");
+    // It is not waited for.
+    expect(home.world.now - before).toBeLessThan(60_000);
+    expect(home.codes(id).at(-1)).toBe("jellyfin_not_shown");
+  });
+
+  test("that does not answer is asked again at the end", async () => {
+    home.world.fault = (app) => (app === "jellyfin" ? 503 : undefined);
+    const { id } = await asked();
+    expect(warned(id)).toEqual([]);
+    expect(home.job(id).jellyfinSeen).toBeNull();
+    await home.finish(id);
+    expect(home.codes(id).at(-1)).toBe("jellyfin_not_updated");
+  });
+});
+
+describe("Sonarr and Radarr down or refusing", () => {
+  type Fault = { at: number; length: number; status: number };
+
+  /**
+   * Archives and brings back, with the apps answering `status` to `length` requests of the jobs
+   * from the one numbered `at`. Returns how many requests the jobs made.
+   */
+  async function roundTrip(media: "movie" | "series", fault: Fault) {
+    await another({});
+    const { world } = home;
+    let requests = 0;
+    world.fault = (app) => {
+      const ofJobs = home.cycling && (app === "sonarr" || app === "radarr");
+      if (!ofJobs) return undefined;
+      requests++;
+      const down = requests >= fault.at && requests < fault.at + fault.length;
+      return down ? fault.status : undefined;
+    };
+    const title = media === "movie" ? world.addMovie() : world.addSeries();
+    const before = paths();
+    const unit = media === "movie" ? MOVIE : SEASON;
+
+    /** Up to the end, trying again what fails. */
+    const end = async (id: number) => {
+      for (;;) {
+        const job = await home.until(id, (j) =>
+          ["awaiting_confirmation", "done", "failed"].includes(j.state),
+        );
+        if (job.state === "done") return;
+        if (job.state === "failed") {
+          expect(job.error?.code).toBe("app_unauthorized");
+          // What the app has to be asked first is asked again.
+          await home.ask(`/jobs/${id}/retry`);
+        } else {
+          await confirm(id, confirmation(id).selectionHash);
+        }
+      }
+    };
+    const archive =
+      media === "movie"
+        ? await home.archiveMovie(title.id)
+        : await home.archiveSeasons(title.id, 1);
+    await end(archive);
+    await end(await home.ofUnits("restore", unit));
+    expect(paths()).toEqual(before);
+    expect(world.disk.size).toBe(0);
+    return requests;
+  }
+
+  test.each(["movie", "series"] as const)(
+    "a %s job waits for an app that is down at any step, and ends by itself",
+    async (media) => {
+      const none = { at: 0, length: 0, status: 0 };
+      const total = await roundTrip(media, none);
+      expect(total).toBeGreaterThan(10);
+      for (let at = 1; at <= total; at++) {
+        await roundTrip(media, { at, length: 2, status: 503 });
+        const retried = home.db
+          .query("SELECT count(*) AS n FROM events WHERE code = 'retried'")
+          .get();
+        expect([at, retried]).toEqual([at, { n: 0 }]);
+      }
+    },
+    120_000,
+  );
+
+  test.each(["movie", "series"] as const)(
+    "a %s job fails at any step if the key is refused, and can be tried again",
+    async (media) => {
+      const none = { at: 0, length: 0, status: 0 };
+      const total = await roundTrip(media, none);
+      for (let at = 1; at <= total; at++) {
+        await roundTrip(media, { at, length: 1, status: 401 });
+        const failed = home.db
+          .query("SELECT count(*) AS n FROM events WHERE code = 'retried'")
+          .get();
+        expect([at, failed]).toEqual([at, { n: 1 }]);
+      }
+    },
+    120_000,
+  );
+});
