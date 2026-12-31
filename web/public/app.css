@@ -1,0 +1,81 @@
+/* Narrow screens first; the colours follow the system. */
+
+:root {
+  color-scheme: light dark;
+  --text: #16181d;
+  --back: #ffffff;
+  --line: #c9ced6;
+  --accent: #0b57d0;
+  --error: #b3261e;
+  font-family: system-ui, sans-serif;
+  color: var(--text);
+  background: var(--back);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e8eaed;
+    --back: #131417;
+    --line: #444953;
+    --accent: #a8c7fa;
+    --error: #f2b8b5;
+  }
+}
+
+body {
+  margin: 0 auto;
+  padding: 0 1rem 2rem;
+  max-width: 60rem;
+  line-height: 1.5;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+a {
+  color: var(--accent);
+}
+
+main form {
+  display: grid;
+  gap: 0.75rem;
+  max-width: 20rem;
+}
+
+input,
+button {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  font: inherit;
+  color: inherit;
+  background: var(--back);
+}
+
+button {
+  cursor: pointer;
+}
+
+header a {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.error {
+  color: var(--error);
+}

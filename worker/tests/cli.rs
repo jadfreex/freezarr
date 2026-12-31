@@ -203,6 +203,50 @@ fn a_replaced_video_is_discarded_and_the_unit_archived_again() {
 }
 
 #[test]
+fn a_cut_discard_does_not_show_as_lost_a_video_the_disk_no_longer_has() {
+    let install = Install::local();
+    let parts = [format!("{MOVIE}/cd1.mkv"), format!("{MOVIE}/cd2.mkv")];
+    for part in &parts {
+        install.put(part, b"a part");
+    }
+    install.put(&subtitle(), b"the subtitle");
+    install.ok(&["archive", MOVIE]);
+    for (part, name) in parts.iter().zip(["cd1 1080p.mkv", "cd2 1080p.mkv"]) {
+        fs::remove_file(install.library(part)).unwrap();
+        install.put(&format!("{MOVIE}/{name}"), b"a much better part");
+    }
+    let typed = format!("{MOVIE}\n");
+
+    // A discard cut after deleting the first video: only the second one is still to lose.
+    fs::remove_file(install.disk(&parts[0])).unwrap();
+    let screen = at_a_terminal_saying_no(&install);
+    let (_, lost) = screen
+        .split_once("Only the disk has this version")
+        .expect(&screen);
+    let (lost, _) = lost.split_once("the library has now").expect(&screen);
+    assert!(!lost.contains(&parts[0]), "{screen}");
+    assert!(lost.contains(&parts[1]), "{screen}");
+
+    // Cut after the second one too: nothing of either version is left to say.
+    fs::remove_file(install.disk(&parts[1])).unwrap();
+    let screen = succeeded(install.at_a_terminal(&["delete-archive", MOVIE], &typed));
+    assert!(screen.contains(&subtitle()), "{screen}");
+    assert!(!screen.contains("this version"), "{screen}");
+    assert!(!screen.contains("the library has now"), "{screen}");
+    assert_eq!(fs::read_dir(install.disk("movies")).unwrap().count(), 0);
+}
+
+/// What `delete-archive` shows before it is told not to go on.
+#[track_caller]
+fn at_a_terminal_saying_no(install: &Install) -> String {
+    let output = install.at_a_terminal(&["delete-archive", MOVIE], "no\n");
+    let screen = String::from_utf8_lossy(&output.stdout).into_owned();
+    let said = failed(output);
+    assert!(said.contains("nothing was deleted"), "{said}");
+    screen
+}
+
+#[test]
 fn a_byte_changed_on_the_disk_is_found_by_verify_and_by_restore() {
     let install = with_movie();
     install.ok(&["archive", MOVIE]);
