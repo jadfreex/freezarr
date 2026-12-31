@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 
 import { html } from "./html";
-import { layout } from "./pages/layout";
+import { layout, viewIn } from "./pages/layout";
 
 test("a title with a script comes out escaped", () => {
   const title = "<script>alert(1)</script>";
-  const page = layout(title, html`<p title="${title}">${title}</p>`).value;
+  const body = html`<p title="${title}">${title}</p>`;
+  const page = layout(viewIn("en", "UTC"), title, body).value;
   expect(page).not.toContain("<script");
   expect(page).toContain("<h1>&lt;script&gt;alert(1)&lt;/script&gt;</h1>");
   expect(page).toContain('<p title="&lt;script&gt;');

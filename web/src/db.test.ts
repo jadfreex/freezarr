@@ -50,7 +50,13 @@ const addUnit = (db: Database, job: number, unit: string, active = 1) =>
     .query("INSERT INTO job_units (job_id, unit, active) VALUES (?, ?, ?)")
     .run(job, unit, active);
 
-/** One row in every table of the first migration. */
+const columns = (db: Database, table: string) =>
+  db
+    .query(`PRAGMA table_info(${table})`)
+    .all()
+    .map((row) => (row as { name: string }).name);
+
+/** One row in every table of the first migration, whichever have run. */
 function fill(db: Database): void {
   const job = addJob(db, "awaiting_confirmation");
   addUnit(db, job, "tv/Serie (2001)/Season 02");
@@ -62,30 +68,27 @@ function fill(db: Database): void {
       VALUES (${job}, 'inspect', '{}', 1, 1);
     INSERT INTO archives VALUES ('movies/Título (2001)', 'Título', NULL, NULL, 2, 'tt3',
       5000000000, '2001-01-01T00:00:00Z', '{"schema":1}');
-    INSERT INTO events (job_id, at, message) VALUES (${job}, 1, 'queued');
     INSERT INTO notifications VALUES (${job}, 'confirm', 1, 1);
     INSERT INTO worker VALUES (1, 1, 1, '0.1.0', '{"state":"missing"}', NULL);
   `);
+  db.run(
+    columns(db, "events").includes("message")
+      ? `INSERT INTO events (job_id, at, message) VALUES (${job}, 1, 'it''s queued')`
+      : `INSERT INTO events (job_id, at, code, data)
+         VALUES (${job}, 1, 'note', '{"text":"it''s queued"}')`,
+  );
 }
 
-/** The rows of every table, by the columns it had when `columns` was taken. */
-function dump(db: Database, columns: Map<string, string[]>) {
-  return [...columns].map(([table, names]) => [
+/** The rows of every table, by the columns it had when `taken` was taken. */
+function dump(db: Database, taken: Map<string, string[]>) {
+  return [...taken].map(([table, names]) => [
     table,
     db.query(`SELECT ${names.join(", ")} FROM ${table} ORDER BY 1, 2`).all(),
   ]);
 }
 
 const columnsOf = (db: Database) =>
-  new Map(
-    tables(db).map((table) => [
-      table,
-      db
-        .query(`PRAGMA table_info(${table})`)
-        .all()
-        .map((row) => (row as { name: string }).name),
-    ]),
-  );
+  new Map(tables(db).map((table) => [table, columns(db, table)]));
 
 test("a new database is current, strict, in WAL and with foreign keys", () => {
   const db = database();
@@ -98,6 +101,7 @@ test("a new database is current, strict, in WAL and with foreign keys", () => {
     "jobs",
     "notifications",
     "sessions",
+    "settings",
     "tasks",
     "worker",
   ]);
@@ -118,6 +122,12 @@ test("a new database is current, strict, in WAL and with foreign keys", () => {
     const found = db.query(`PRAGMA ${pragma}`).get() as object;
     expect(Object.values(found)).toEqual([expected]);
   }
+  // No language chosen, in the only row that there can be.
+  expect(db.query("SELECT * FROM settings").all()).toEqual([
+    { id: 1, language: null },
+  ]);
+  expect(() => db.run("INSERT INTO settings (id) VALUES (2)")).toThrow("CHECK");
+  expect(() => db.run("UPDATE settings SET language = 'fr'")).toThrow("CHECK");
 });
 
 test("a database of migration 1 reaches the current one with its data", () => {
@@ -126,21 +136,30 @@ test("a database of migration 1 reaches the current one with its data", () => {
     MIGRATIONS.slice(0, 1),
   );
   fill(old);
-  const columns = columnsOf(old);
-  const before = dump(old, columns);
+  const taken = columnsOf(old);
+  // The one column that changes: the phrase of an event.
+  taken.set("events", ["id", "job_id", "at"]);
+  const before = dump(old, taken);
   for (const [, rows] of before) expect(rows).toHaveLength(1);
   old.close();
 
   const db = database();
   expect(version(db)).toBe(MIGRATIONS.length);
-  expect(dump(db, columns)).toEqual(before);
+  expect(dump(db, taken)).toEqual(before);
+  expect(columns(db, "events")).toEqual(["id", "job_id", "at", "code", "data"]);
+  expect(db.query("SELECT code, data FROM events").all()).toEqual([
+    { code: "note", data: '{"text":"it\'s queued"}' },
+  ]);
+  // They still hang from their job.
+  db.run("DELETE FROM jobs");
+  expect(db.query("SELECT * FROM events").all()).toEqual([]);
 });
 
 test("a later migration may rebuild a table without losing what hangs from it", () => {
   const first = database(MIGRATIONS);
   fill(first);
-  const columns = columnsOf(first);
-  const before = dump(first, columns);
+  const taken = columnsOf(first);
+  const before = dump(first, taken);
   const { sql } = first
     .query("SELECT sql FROM sqlite_schema WHERE name = 'jobs'")
     .get() as { sql: string };
@@ -154,7 +173,7 @@ test("a later migration may rebuild a table without losing what hangs from it", 
     ALTER TABLE jobs_new RENAME TO jobs;`;
   const db = database([...MIGRATIONS, rebuild]);
   expect(version(db)).toBe(MIGRATIONS.length + 1);
-  expect(dump(db, columns)).toEqual(before);
+  expect(dump(db, taken)).toEqual(before);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   // And the foreign keys are on again.
   db.run("DELETE FROM jobs");
@@ -164,8 +183,8 @@ test("a later migration may rebuild a table without losing what hangs from it", 
 test("a migration that fails, or orphans rows, leaves the database as it was", () => {
   const first = database();
   fill(first);
-  const columns = columnsOf(first);
-  const before = dump(first, columns);
+  const taken = columnsOf(first);
+  const before = dump(first, taken);
   first.close();
   open.length = 0;
 
@@ -178,7 +197,7 @@ test("a migration that fails, or orphans rows, leaves the database as it was", (
     const db = database();
     expect(version(db)).toBe(MIGRATIONS.length);
     expect(tables(db)).not.toContain("more");
-    expect(dump(db, columns)).toEqual(before);
+    expect(dump(db, taken)).toEqual(before);
   }
 });
 

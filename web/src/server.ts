@@ -19,10 +19,16 @@ import {
 import { type Config, ConfigError, loadConfig } from "./config";
 import { backup, openDatabase } from "./db";
 import type { Html } from "./html";
-import { problemPage } from "./pages/layout";
+import {
+  acceptedLanguage,
+  isLanguage,
+  type Language,
+  savedLanguage,
+  saveLanguage,
+} from "./language";
+import { problemPage, type View, viewIn } from "./pages/layout";
 import { libraryPage } from "./pages/library";
 import { loginPage } from "./pages/login";
-import { texts } from "./texts";
 
 export interface Deps {
   config: Config;
@@ -99,8 +105,24 @@ const redirect = (to: string, cookie?: string) =>
     ...(cookie !== undefined && { "Set-Cookie": cookie }),
   });
 
-const forbidden = () =>
-  page(problemPage(texts.forbidden, texts.forbiddenWhy), 403);
+/** The chosen language, or else the one that the browser asks for, or else English. */
+function viewOf(deps: Deps, request: Request, session?: Session): View {
+  const { config, db, csrfLifetime } = deps;
+  let saved: Language | null = null;
+  try {
+    saved = savedLanguage(db);
+  } catch {
+    // The page that says that something is broken is shown all the same.
+  }
+  return viewIn(
+    saved ?? acceptedLanguage(request.headers.get("accept-language")) ?? "en",
+    config.timeZone,
+    session && csrfToken(config.sessionSecret, session, csrfLifetime),
+  );
+}
+
+const forbidden = (view: View) =>
+  page(problemPage(view, view.texts.forbidden, view.texts.forbiddenWhy), 403);
 
 export function routes(deps: Deps): Routes {
   const { config, db, now = Date.now, log = console.log } = deps;
@@ -111,12 +133,8 @@ export function routes(deps: Deps): Routes {
     "/": {
       GET: {
         access: "session",
-        handle: (session) =>
-          page(
-            libraryPage(
-              csrfToken(config.sessionSecret, session, deps.csrfLifetime),
-            ),
-          ),
+        handle: (session, _form, request) =>
+          page(libraryPage(viewOf(deps, request, session))),
       },
     },
     "/login": {
@@ -125,7 +143,7 @@ export function routes(deps: Deps): Routes {
         handle: (request) =>
           findSession(db, config.passwordHash, request, now())
             ? redirect("/")
-            : page(loginPage(false)),
+            : page(loginPage(viewOf(deps, request), false)),
       },
       POST: {
         access: "public",
@@ -136,7 +154,7 @@ export function routes(deps: Deps): Routes {
           );
           if (!right) {
             log("freezarr: sign-in refused");
-            return page(loginPage(true), 401);
+            return page(loginPage(viewOf(deps, request), true), 401);
           }
           // The session that the browser had, if any, ends here.
           const old = findSession(db, config.passwordHash, request, now());
@@ -149,6 +167,20 @@ export function routes(deps: Deps): Routes {
       POST: {
         access: "session",
         handle: (session) => redirect("/login", endSession(db, session)),
+      },
+    },
+    "/language": {
+      POST: {
+        access: "session",
+        handle(_session, form, request) {
+          const language = form.get("language");
+          if (!isLanguage(language)) {
+            const view = viewOf(deps, request);
+            return page(problemPage(view, view.texts.badRequest), 400);
+          }
+          saveLanguage(db, language);
+          return redirect("/");
+        },
       },
     },
     "/healthz": {
@@ -226,10 +258,13 @@ async function answer(
     method === "POST" &&
     request.headers.get("origin") !== config.publicOrigin
   ) {
-    return forbidden();
+    return forbidden(viewOf(deps, request));
   }
 
-  const tooLarge = () => page(problemPage(texts.tooLarge), 413);
+  const tooLarge = () => {
+    const view = viewOf(deps, request);
+    return page(problemPage(view, view.texts.tooLarge), 413);
+  };
   if (route?.access === "public") {
     const form = await readForm(request);
     return form === null ? tooLarge() : route.handle(request, form);
@@ -237,14 +272,17 @@ async function answer(
   // All that is left is for a session, what has no route too.
   const session = findSession(db, config.passwordHash, request, now());
   if (session === null) return redirect("/login");
-  if (route === undefined) return page(problemPage(texts.notFound), 404);
+  if (route === undefined) {
+    const view = viewOf(deps, request);
+    return page(problemPage(view, view.texts.notFound), 404);
+  }
   const form = await readForm(request);
   if (form === null) return tooLarge();
   if (
     method === "POST" &&
     !csrfMatches(config.sessionSecret, session, form.get(CSRF_FIELD))
   ) {
-    return forbidden();
+    return forbidden(viewOf(deps, request));
   }
   return route.handle(session, form, request);
 }
@@ -266,7 +304,8 @@ export function serve(
       const { name, message } = error as Error;
       const path = pathOf(request);
       log(`freezarr: ${request.method} ${path}: ${name}: ${message}`);
-      response = page(problemPage(texts.broken), 500);
+      const view = viewOf(deps, request);
+      response = page(problemPage(view, view.texts.broken), 500);
     }
     for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
       response.headers.set(header, value);

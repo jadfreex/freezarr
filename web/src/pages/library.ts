@@ -1,8 +1,7 @@
-// The start page. The list of titles comes with the clients of Sonarr and Radarr.
+// The start page.
 
 import { type Html, html } from "../html";
-import { texts } from "../texts";
-import { layout } from "./layout";
+import { layout, type View } from "./layout";
 
-export const libraryPage = (csrf: string): Html =>
-  layout(texts.library, html`<p>${texts.libraryEmpty}</p>`, csrf);
+export const libraryPage = (view: View): Html =>
+  layout(view, view.texts.library, html`<p>${view.texts.libraryEmpty}</p>`);

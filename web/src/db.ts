@@ -145,8 +145,34 @@ CREATE TABLE worker (
 ) STRICT;
 `;
 
+// Two languages: the chosen one is a setting, and the history is kept as codes. What
+// was written as a phrase is kept as a note.
+const SECOND = `
+CREATE TABLE settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  language TEXT CHECK (language IN ('en', 'es'))
+) STRICT;
+
+INSERT INTO settings (id) VALUES (1);
+
+CREATE TABLE events_new (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+  at INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  data TEXT NOT NULL CHECK (json_valid(data))
+) STRICT;
+
+INSERT INTO events_new
+  SELECT id, job_id, at, 'note', json_object('text', message) FROM events;
+DROP TABLE events;
+ALTER TABLE events_new RENAME TO events;
+
+CREATE INDEX events_job ON events (job_id);
+`;
+
 /** Migration n is at index n - 1; `user_version` says how many have run. */
-export const MIGRATIONS: readonly string[] = [FIRST];
+export const MIGRATIONS: readonly string[] = [FIRST, SECOND];
 
 export function openDatabase(path: string, migrations = MIGRATIONS): Database {
   const db = new Database(path, { strict: true });

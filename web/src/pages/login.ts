@@ -1,13 +1,16 @@
 import { type Html, html } from "../html";
-import { texts } from "../texts";
-import { layout } from "./layout";
+import { layout, type View } from "./layout";
 
-export const loginPage = (failed: boolean): Html =>
+export const loginPage = (view: View, failed: boolean): Html =>
   layout(
-    texts.signIn,
-    html`${failed && html`<p class="error" role="alert">${texts.signInFailed}</p>`}
+    view,
+    view.texts.signIn,
+    html`${
+        failed &&
+        html`<p class="error" role="alert">${view.texts.signInFailed}</p>`
+      }
       <form method="post" action="/login">
-        <label for="password">${texts.password}</label>
+        <label for="password">${view.texts.password}</label>
         <input
           id="password"
           name="password"
@@ -16,6 +19,6 @@ export const loginPage = (failed: boolean): Html =>
           required
           autofocus
         />
-        <button>${texts.signIn}</button>
+        <button>${view.texts.signIn}</button>
       </form>`,
   );

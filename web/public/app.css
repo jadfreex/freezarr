@@ -49,6 +49,23 @@ main form {
   max-width: 20rem;
 }
 
+header .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+header form {
+  display: flex;
+  gap: 0.25rem;
+}
+
+/* The language in use, told apart by more than its colour. */
+button[aria-pressed="true"] {
+  border: 2px solid var(--accent);
+  font-weight: bold;
+}
+
 input,
 button {
   box-sizing: border-box;
