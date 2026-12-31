@@ -1268,8 +1268,10 @@ fn require_other_version(
             }
         }
         UnitKind::Season => {
+            // As with a movie, one that was already there is not what replaced another.
             let there: BTreeSet<(u32, u32)> = library
                 .iter()
+                .filter(|f| !of_the_copy(f, manifest))
                 .filter_map(|f| episodes(name_of(f.path.as_str()), false))
                 .flatten()
                 .collect();
@@ -1329,8 +1331,9 @@ fn require_comparable_size(plan: &DeletePlan) -> Result<(), Failure> {
                 let shares = 2 * held.len() as u64;
                 for &(season, episode) in &held {
                     let holds = |f: &&FileInfo| {
-                        episodes(name_of(f.path.as_str()), false)
-                            .is_some_and(|there| there.contains(&(season, episode)))
+                        !of_the_copy(f, manifest)
+                            && episodes(name_of(f.path.as_str()), false)
+                                .is_some_and(|there| there.contains(&(season, episode)))
                     };
                     let largest = plan.videos.iter().filter(holds).map(|f| f.size).max();
                     let largest = largest.unwrap_or(0);

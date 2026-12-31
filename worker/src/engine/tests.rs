@@ -2483,3 +2483,62 @@ fn by_hand_a_sample_covers_no_episode() {
         }
     }
 }
+
+#[test]
+fn a_video_of_an_episode_that_was_already_there_is_no_other_version_of_it() {
+    const LOST: &str = "Show - S02E01.mkv";
+    const EXTRA_OF_IT: &str = "Show - S02E01.extra.mkv";
+    const UPGRADED: &str = "Show - S02E01 1080p.mkv";
+    const SAMPLE: &str = "Show - S02E01.sample.mkv";
+    // What arrives after the first of two videos of the episode goes, how it is deleted, and
+    // whether the copy may go. From the web `tracked` says which videos the app knows.
+    type Case = (
+        Option<(&'static str, usize)>,
+        Option<&'static [&'static str]>,
+        Option<&'static str>,
+    );
+    let refused = Some("no other version of S02E01");
+    let cases: [Case; 5] = [
+        (None, None, refused),
+        (None, Some(&[EXTRA_OF_IT]), refused),
+        (Some((UPGRADED, 80)), None, None),
+        (Some((UPGRADED, 80)), Some(&[UPGRADED, EXTRA_OF_IT]), None),
+        // Nor does it lend its size to a small one that arrives.
+        (Some((SAMPLE, 10)), None, Some("(100 bytes)")),
+    ];
+    for (arrives, tracked, refusal) in cases {
+        let world = World::new();
+        world.put(&format!("{SEASON}/{LOST}"), &"x".repeat(100));
+        world.put(&format!("{SEASON}/{EXTRA_OF_IT}"), &"e".repeat(60));
+        world
+            .run(|_| {}, |engine| engine.archive_by_hand(&unit(SEASON)))
+            .unwrap();
+        fs::remove_file(world.library(&format!("{SEASON}/{LOST}"))).unwrap();
+        if let Some((name, size)) = arrives {
+            world.put(&format!("{SEASON}/{name}"), &"y".repeat(size));
+        }
+        let before = tree(&world.disk(""));
+        let result = match tracked {
+            None => world.run(
+                |_| {},
+                |engine| {
+                    let plan = engine.plan_delete_by_hand(&unit(SEASON))?;
+                    engine.delete(plan)
+                },
+            ),
+            Some(tracked) => delete(&world, &discard(&world, SEASON, tracked, &[LOST]), true),
+        };
+        let case = format!("{arrives:?}, tracked: {tracked:?}");
+        match refusal {
+            None => {
+                result.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(!world.disk(SEASON).exists(), "{case}");
+            }
+            Some(why) => {
+                let message = assert_fails(result, ErrorCode::Changed);
+                assert!(message.contains(why), "{case}: {message}");
+                assert_eq!(tree(&world.disk("")), before, "{case}");
+            }
+        }
+    }
+}
