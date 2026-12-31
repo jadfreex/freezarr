@@ -1771,12 +1771,10 @@ fn a_file_with_another_content_is_listed_and_does_not_hold_a_cut_cleaning() {
 #[test]
 fn what_a_cut_deletion_already_took_does_not_hold_the_rest() {
     let world = cut_after_the_subtitle(true);
-    // The library lacks it, and there is no copy left to bring back: nothing is there to lose.
+    // The library lacks it, and there is no copy left to bring back: nothing is there to lose,
+    // and the disk does not have it to show.
     fs::remove_file(world.disk(SUBTITLE)).unwrap();
-    assert_eq!(
-        listed_by_hand(&world),
-        Ok((vec!["Film (2001).es.srt".to_owned()], Vec::new()))
-    );
+    assert_eq!(listed_by_hand(&world), Ok((Vec::new(), Vec::new())));
     assert_disk_is_empty(&world);
 }
 

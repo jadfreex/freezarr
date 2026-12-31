@@ -1138,6 +1138,9 @@ impl<'a> Engine<'a> {
             .differ
             .into_iter()
             .partition(|path| now(path).is_none());
+        // What a cut deletion already took from the disk is in neither place.
+        plan.missing
+            .retain(|path| plan.delete.iter().any(|r| r.path == *path));
         plan.seen = listing
             .iter()
             .filter(|f| manifest.files.iter().any(|r| r.path == f.path))
