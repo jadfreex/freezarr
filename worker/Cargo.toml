@@ -19,6 +19,8 @@ ts-rs = { version = "12", features = ["no-serde-warnings"] }
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
+# The tests of the commands type at a terminal of their own.
+rustix = { version = "1", features = ["pty"] }
 tempfile = "3"
 
 [lints.rust]

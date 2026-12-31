@@ -34,6 +34,9 @@ impl<'de> Deserialize<'de> for SchemaVersion {
 pub struct Manifest {
     pub schema: SchemaVersion,
     pub status: ManifestStatus,
+    /// Set before the first original is deleted, by the web or by hand, and never unset: from
+    /// then on the copy may be the only one of some file, whatever `status` says.
+    pub release_started: bool,
     pub unit: UnitPath,
     pub kind: UnitKind,
     /// Empty, like `year` and `ids`, after archiving by hand.

@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "status": "deleted",
+  "release_started": false,
   "unit": "movies/Título (2001)",
   "kind": "movie",
   "title": "Título",

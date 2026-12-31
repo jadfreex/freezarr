@@ -10,4 +10,8 @@ export type DeleteUnit = {
    * What `restore_copy` returned, or `inspect` when discarding a copy.
    */
   files: Array<FileInfo>;
+  /**
+   * Videos of the copy the user accepts to lose, because the library has another version.
+   */
+  replaced: Array<RelPath>;
 };

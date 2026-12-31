@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "status": "verified",
+  "release_started": false,
   "unit": "tv/Serie (2001)/Season 02",
   "kind": "season",
   "title": "Serie",
