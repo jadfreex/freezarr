@@ -59,26 +59,24 @@ impl Library {
         child: Option<Child>,
         greeting: Duration,
     ) -> Result<Self, Failure> {
-        let mut library = Self {
-            requests: Box::new(requests),
-            answers: Box::new(answers),
-            child: None,
-            body: Vec::new(),
-            broken: None,
-            version: String::new(),
+        let mut requests: Box<dyn Write + Send> = Box::new(requests);
+        let mut answers: Box<dyn BufRead + Send> = Box::new(answers);
+        let hello = Request::Hello {
+            protocol: ProtocolVersion::CURRENT,
         };
-        // In a thread, so that the wait can end: a key without its forced command gives a
-        // shell, which reads the greeting and never answers it.
+        // From this thread: a line this short fits in the pipe, whether or not anyone reads it.
+        let sent = send(&mut requests, &hello, &[])?;
+        // The answer is read in another, so that the wait can end: a key without its forced
+        // command gives a shell, which reads the greeting and never answers it.
         let (done, wait) = mpsc::channel();
         thread::spawn(move || {
-            let hello = Request::Hello {
-                protocol: ProtocolVersion::CURRENT,
-            };
-            let answer = library.ask(&hello, &[]);
-            let _ = done.send((library, answer));
+            let answer = read_frame::<Response>(&mut answers, &mut Vec::new());
+            let _ = done.send((answers, answer));
         });
-        let Ok((mut library, answer)) = wait.recv_timeout(greeting) else {
-            // The thread may go on reading: something the process started can hold the pipe.
+        let Ok((answers, answer)) = wait.recv_timeout(greeting) else {
+            // Nothing waits for that thread: it may go on reading for good, as something the
+            // process started can hold the pipe. Closing the input ends most of those.
+            drop(requests);
             if let Some(mut child) = child {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -88,8 +86,15 @@ impl Library {
                  library.command has its forced command in authorized_keys"
             )));
         };
-        library.child = child;
-        match answer? {
+        let mut library = Self {
+            requests,
+            answers,
+            child,
+            body: Vec::new(),
+            broken: None,
+            version: String::new(),
+        };
+        match library.answered(sent, answer)? {
             Response::Hello { version, .. } => library.version = version,
             other => return Err(library.unexpected(&other)),
         }
@@ -204,14 +209,18 @@ impl Library {
         if let Some(why) = &self.broken {
             return Err(why.clone());
         }
-        let sent = match write_frame(&mut self.requests, request, body) {
-            Ok(()) => Ok(()),
-            // An agent that gave up may have said why before the pipe broke.
-            Err(FrameError::Io(e)) => Err(e),
-            // Nothing was written.
-            Err(e) => return Err(unsupported(e.to_string())),
-        };
-        let why = match read_frame::<Response>(&mut self.answers, &mut self.body) {
+        let sent = send(&mut self.requests, request, body)?;
+        let answer = read_frame::<Response>(&mut self.answers, &mut self.body);
+        self.answered(sent, answer)
+    }
+
+    /// What a request came to: how it was sent and what was read back.
+    fn answered(
+        &mut self,
+        sent: io::Result<()>,
+        answer: Result<Option<Response>, FrameError>,
+    ) -> Result<Response, Failure> {
+        let why = match answer {
             Ok(Some(Response::Failed { code, message })) => {
                 return Err(Failure::new(code, format!("the agent says: {message}")));
             }
@@ -247,6 +256,21 @@ impl Drop for Library {
             }
             let _ = child.wait();
         }
+    }
+}
+
+/// Writes a request. A broken pipe comes back in the inner result: an agent that gave up may
+/// have said why before it broke.
+fn send(
+    requests: &mut impl Write,
+    request: &Request,
+    body: &[u8],
+) -> Result<io::Result<()>, Failure> {
+    match write_frame(requests, request, body) {
+        Ok(()) => Ok(Ok(())),
+        Err(FrameError::Io(e)) => Ok(Err(e)),
+        // Nothing was written.
+        Err(e) => Err(unsupported(e.to_string())),
     }
 }
 
@@ -331,6 +355,24 @@ mod tests {
             assert_eq!(failure.code, ErrorCode::LibraryUnreachable, "{script}");
             assert!(failure.message.contains("forced command"), "{failure}");
             assert!(started.elapsed() < Duration::from_secs(5), "{script}");
+        }
+    }
+
+    /// The daemon lives for days and tries again: what holds the pipe after the process
+    /// is killed has its input closed, which ends what only waits to be asked.
+    #[test]
+    fn a_greeting_that_is_given_up_closes_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let ended = dir.path().join("ended");
+        // The part in brackets is a process of its own: killing its parent does not end it.
+        let script = "(cat > /dev/null; : > \"$0\"); true";
+        let command = ["sh", "-c", script, ended.to_str().unwrap()].map(str::to_owned);
+        let connected = Library::spawn_within(&command, Duration::from_millis(200));
+        assert_eq!(code(connected), ErrorCode::LibraryUnreachable);
+        let started = Instant::now();
+        while !ended.exists() {
+            assert!(started.elapsed() < Duration::from_secs(5), "still open");
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
