@@ -3,10 +3,13 @@
 :root {
   color-scheme: light dark;
   --text: #16181d;
+  --muted: #4b5260;
   --back: #ffffff;
+  --card: #f4f6f8;
   --line: #c9ced6;
   --accent: #0b57d0;
   --error: #b3261e;
+  --warning: #7a4f00;
   font-family: system-ui, sans-serif;
   color: var(--text);
   background: var(--back);
@@ -15,10 +18,13 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --text: #e8eaed;
+    --muted: #b8bec8;
     --back: #131417;
+    --card: #1d1f24;
     --line: #444953;
     --accent: #a8c7fa;
     --error: #f2b8b5;
+    --warning: #ffd58a;
   }
 }
 
@@ -27,37 +33,67 @@ body {
   padding: 0 1rem 2rem;
   max-width: 60rem;
   line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.2rem;
+}
+
+h3 {
+  font-size: 1.05rem;
+  margin: 0;
 }
 
 header {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem;
-  align-items: center;
-  justify-content: space-between;
   padding: 0.5rem 0;
   border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  margin: 0;
+  font-weight: bold;
+}
+
+nav,
+header .actions,
+header form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
 }
 
 a {
   color: var(--accent);
 }
 
+nav a,
+.status a,
+.button,
+.cards h2 a,
+a.why,
+main > p > a {
+  display: inline-flex;
+  min-height: 44px;
+  min-width: 44px;
+  align-items: center;
+}
+
+.status {
+  padding: 0;
+  margin: 0.5rem 0 0;
+  list-style: none;
+  color: var(--muted);
+}
+
 main form {
   display: grid;
   gap: 0.75rem;
   max-width: 20rem;
-}
-
-header .actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-}
-
-header form {
-  display: flex;
-  gap: 0.25rem;
 }
 
 /* The language in use, told apart by more than its colour. */
@@ -67,7 +103,9 @@ button[aria-pressed="true"] {
 }
 
 input,
-button {
+select,
+button,
+.button {
   box-sizing: border-box;
   min-height: 44px;
   padding: 0 0.75rem;
@@ -78,14 +116,120 @@ button {
   background: var(--back);
 }
 
+.button {
+  color: var(--accent);
+  text-decoration: none;
+}
+
 button {
   cursor: pointer;
 }
 
-header a {
-  display: inline-flex;
+button.danger {
+  padding: 0.5rem 0.75rem;
+  border: 2px solid var(--error);
+  color: var(--error);
+  font-weight: bold;
+}
+
+.cards,
+.files,
+.seasons,
+.warnings {
+  padding: 0;
+  list-style: none;
+}
+
+.cards > li {
+  margin-bottom: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--card);
+}
+
+.cards p,
+.cards h2 {
+  margin: 0.25rem 0;
+}
+
+summary {
   min-height: 44px;
+  padding: 0.5rem 0;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+
+label.check {
+  display: flex;
+  min-height: 44px;
+  gap: 0.75rem;
   align-items: center;
+}
+
+label.check input {
+  min-height: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: none;
+}
+
+.files li,
+.history li {
+  margin-bottom: 0.5rem;
+}
+
+.path {
+  display: block;
+  color: var(--muted);
+}
+
+.detail {
+  display: block;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.why {
+  color: var(--muted);
+}
+
+.warning,
+.warnings {
+  color: var(--warning);
+}
+
+.warnings li {
+  padding-left: 0.75rem;
+  border-left: 4px solid var(--warning);
+  margin-bottom: 0.5rem;
+}
+
+.state {
+  margin: 0.25rem 0;
+  font-weight: bold;
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 0.75rem;
+}
+
+.speed,
+.eta {
+  display: inline-block;
+  margin-left: 0.5rem;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 1rem;
+}
+
+dd {
+  margin: 0;
 }
 
 :focus-visible {

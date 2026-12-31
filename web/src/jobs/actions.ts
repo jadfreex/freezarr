@@ -14,6 +14,7 @@ import { resolveTitle } from "./release";
 import { findTitle, mediaOf, restorable } from "./restore";
 import {
   addTask,
+  askReading,
   copyOf,
   filesOf,
   finishTask,
@@ -249,6 +250,9 @@ function giveUp({ db, clock }: Context, job: Job): Job | null {
       addTask(db, { ...task, rehash: false }, clock.now());
     }
   }
+  // What the worker copied, if anything, shows up as an unfinished copy once the disk is read,
+  // after the temporaries are gone.
+  if (job.kind === "archive" && copying) askReading(db, clock.now());
   addEvent(db, job.id, clock.now(), coded("cancelled", {}));
   return after;
 }
@@ -308,14 +312,6 @@ export function bringBack(ctx: Context, id: number): Promise<Outcome> {
   });
 }
 
-/** Asks the worker for every manifest, unless it is already asked. */
 export function readDisk({ db, clock }: Context): void {
-  db.transaction(() => {
-    const asked = openTasks(db).some(
-      (t) => t.payload.kind === "list_archives" && t.jobId === null,
-    );
-    if (!asked) {
-      addTask(db, { kind: "list_archives", job_id: null }, clock.now());
-    }
-  })();
+  askReading(db, clock.now());
 }

@@ -5,12 +5,15 @@ import type { ProtocolVersion } from "./ProtocolVersion";
 /**
  * `POST /api/worker/poll`.
  */
-export type PollRequest = { protocol: ProtocolVersion, 
-/**
- * Version of the executor.
- */
-version: string, disk: DiskState, 
-/**
- * Why the executor is not taking work, if it is not.
- */
-busy: string | null, };
+export type PollRequest = {
+  protocol: ProtocolVersion;
+  /**
+   * Version of the executor.
+   */
+  version: string;
+  disk: DiskState;
+  /**
+   * Why the executor is not taking work, if it is not.
+   */
+  busy: string | null;
+};

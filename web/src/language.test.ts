@@ -28,7 +28,8 @@ const config = loadConfig({
   SESSION_SECRET: "session-secret-".padEnd(40, "s"),
   WORKER_TOKEN: "worker-token-".padEnd(40, "w"),
   LIBRARY_PREFIX: "/data/media",
-  RADARR_URL: "http://radarr:7878",
+  // Nothing listens there: the library says that the app does not answer.
+  RADARR_URL: "http://127.0.0.1:1",
   RADARR_API_KEY: "radarr-key",
 });
 
@@ -318,6 +319,7 @@ test("every code has its words in both languages", () => {
     invalidated: { attempt: 2, detail: null },
     leftover: { files: ["movies/A/new.srt"] },
     monitoring_unknown: { unit: "movies/A" },
+    season_airing: { seasons: [1] },
   };
   for (const [code, data] of Object.entries(samples)) {
     const event = { code, data } as Coded;

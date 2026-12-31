@@ -274,6 +274,19 @@ export function finishTask(
   ).run(result === null ? null : JSON.stringify(result), now, id);
 }
 
+/**
+ * Asks the worker for every manifest, unless it is already asked: from the button, and by the
+ * web itself once a copy may have appeared or gone.
+ */
+export function askReading(db: Database, now: number): void {
+  db.transaction(() => {
+    const asked = openTasks(db).some(
+      (t) => t.payload.kind === "list_archives" && t.jobId === null,
+    );
+    if (!asked) addTask(db, { kind: "list_archives", job_id: null }, now);
+  })();
+}
+
 /** The latest reading of the disk that ended well: of a job, or of anyone. */
 export function listingOf(db: Database, job?: number): Listing | null {
   const found = db

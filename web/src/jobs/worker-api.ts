@@ -21,7 +21,9 @@ import {
   ProtocolMismatch,
   SCHEMA,
 } from "./parse";
+import { rateOf, readProgress } from "./progress";
 import {
+  askReading,
   clearWait,
   copyOf,
   failJob,
@@ -249,6 +251,8 @@ function applyOk(ctx: Context, row: TaskRow, job: Job, output: Output): void {
         db.query("DELETE FROM archives WHERE unit = ?").run(unit);
       }
       move(db, job, "deleted", clock.now());
+      // The last reading still has the copy.
+      askReading(db, clock.now());
       break;
     case "list_archives":
       rebuildArchives(db, output.manifests);
@@ -432,9 +436,16 @@ export async function progress(
   const row = taskById(db, id);
   // A task that is not waited for any more is to be left.
   if (row === null || row.state === "done") return json({ cancel: true });
+  const now = clock.now();
+  const before = db
+    .query("SELECT progress FROM tasks WHERE id = ?")
+    .get(id) as {
+    progress: string | null;
+  };
+  const kept = before.progress === null ? null : readProgress(before.progress);
   db.query("UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?").run(
-    JSON.stringify(message),
-    clock.now(),
+    JSON.stringify({ ...message, at: now, rate: rateOf(kept, message, now) }),
+    now,
     id,
   );
   db.query("UPDATE worker SET last_seen_at = ?").run(clock.now());

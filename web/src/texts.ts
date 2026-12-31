@@ -5,6 +5,7 @@ import type { AppName, Code, Coded, Codes, JobKind, WaitReason } from "./codes";
 import type { JobState } from "./db";
 import type { Format } from "./format";
 import type { ErrorCode } from "./generated/ErrorCode";
+import type { Phase } from "./generated/Phase";
 import type { Language } from "./language";
 
 export interface Texts {
@@ -18,6 +19,76 @@ export interface Texts {
   language: string;
   library: string;
   libraryEmpty: string;
+  jobs: string;
+  archived: string;
+  noJobs: string;
+  noArchived: string;
+  header: {
+    never: string;
+    seen(ago: string): string;
+    free(size: string): string;
+    noDisk: string;
+    diskUnknown: string;
+    awaiting(count: number, format: Format): string;
+    outdated: Record<"web" | "worker", string>;
+  };
+  search: string;
+  sortBy: string;
+  sorts: Record<"size" | "name", string>;
+  apply: string;
+  noMatch: string;
+  movies: string;
+  series: string;
+  season(number: number, format: Format): string;
+  seasonList(numbers: number[], format: Format): string;
+  episodes(count: number, format: Format): string;
+  onAir: string;
+  archive: string;
+  chooseSeason: string;
+  openJob: string;
+  appDown(why: string): string;
+  kinds: Record<JobKind, string>;
+  waiting: string;
+  paused: string;
+  phases: Record<Phase, string>;
+  progress: string;
+  done(done: string, total: string): string;
+  left(time: string): string;
+  review: string;
+  bringBack: string;
+  retry: string;
+  cancel: string;
+  files: string;
+  noFiles: string;
+  history: string;
+  seasonsLabel: string;
+  episodesLabel: string;
+  sizeLabel: string;
+  /** What each kind of job deletes and keeps; `button` names the title. */
+  confirm: Record<
+    JobKind,
+    {
+      deletes: string;
+      stays: string;
+      list: string;
+      button(title: string): string;
+    }
+  >;
+  otherFiles(count: number, format: Format): string;
+  replaced: string;
+  instead: string;
+  differ: string;
+  missing: string;
+  notNow: string;
+  restore: string;
+  discard: string;
+  readDisk: string;
+  reading: string;
+  readFailed: string;
+  askedAgain: string;
+  unfinished: string;
+  unfinishedStarted: string;
+  unreadable: string;
   forbidden: string;
   forbiddenWhy: string;
   notFound: string;
@@ -94,6 +165,106 @@ const en: Texts = {
   language: "Language",
   library: "Library",
   libraryEmpty: "There is nothing to show here yet.",
+  jobs: "Jobs",
+  archived: "Archived",
+  noJobs: "Nothing has been asked for yet.",
+  noArchived: "Nothing is archived.",
+  header: {
+    never: "The worker has never connected",
+    seen: (ago) => `Worker seen ${ago}`,
+    free: (size) => `${size} free on the disk`,
+    noDisk: "The archive disk is not connected",
+    diskUnknown: "Free space unknown",
+    awaiting: (count, format) =>
+      count === 1
+        ? "1 job waits for your confirmation"
+        : `${format.number(count)} jobs wait for your confirmation`,
+    outdated: {
+      web: "The worker and the web are of different versions: update the web",
+      worker:
+        "The worker and the web are of different versions: update the worker",
+    },
+  },
+  search: "Search",
+  sortBy: "Sort by",
+  sorts: { size: "Size", name: "Name" },
+  apply: "Show",
+  noMatch: "No title matches.",
+  movies: "Movies",
+  series: "Series",
+  season: (number, format) =>
+    number === 0 ? "Specials" : `Season ${format.number(number)}`,
+  seasonList: (numbers, format) =>
+    `${numbers.length === 1 ? "season" : "seasons"} ` +
+    format.list(numbers.map((n) => format.number(n))),
+  episodes: (count, format) =>
+    `${format.number(count)} ${count === 1 ? "episode" : "episodes"}`,
+  onAir: "Still airing",
+  archive: "Archive",
+  chooseSeason: "Choose at least one season.",
+  openJob: "It is in an open job",
+  appDown: (why) => `${why} Its titles are not listed.`,
+  kinds: { archive: "Archive", restore: "Bring back", discard: "Discard copy" },
+  waiting: "Waiting:",
+  paused: "Paused: the computer of the disk is busy",
+  phases: {
+    listing: "Listing",
+    copying: "Copying",
+    verifying: "Verifying",
+    deleting: "Deleting",
+  },
+  progress: "Progress",
+  done: (done, total) => `${done} of ${total}`,
+  left: (time) => `about ${time} left`,
+  review: "Review and confirm",
+  bringBack: "Bring back what is missing",
+  retry: "Retry",
+  cancel: "Cancel",
+  files: "Files",
+  noFiles: "No files are listed yet.",
+  history: "History",
+  seasonsLabel: "Seasons",
+  episodesLabel: "Episodes",
+  sizeLabel: "Size",
+  confirm: {
+    archive: {
+      deletes: "The original is deleted from the library.",
+      stays:
+        "Only one copy will remain, on the disk; it is not a backup. The title stays in the app, not monitored.",
+      list: "Files that will be deleted from the library",
+      button: (title) => `Delete the original of ${title}`,
+    },
+    restore: {
+      deletes: "The copy is deleted from the disk.",
+      stays: "The title stays in the library, where it was brought back.",
+      list: "Files that will be deleted from the disk",
+      button: (title) => `Delete the copy of ${title}`,
+    },
+    discard: {
+      deletes: "The copy is deleted from the disk.",
+      stays: "The library is left as it is.",
+      list: "Files that will be deleted from the disk",
+      button: (title) => `Delete the copy of ${title}`,
+    },
+  },
+  otherFiles: (count, format) =>
+    count === 1
+      ? "1 of the files is not a video that the app knows, like a subtitle."
+      : `${format.number(count)} of the files are not videos that the app knows, like subtitles.`,
+  replaced: "Videos of the copy that only the disk has",
+  instead: "What the library has instead",
+  differ: "The library has another content in these",
+  missing: "Only the disk has these: deleting them is for good",
+  notNow: "Not now",
+  restore: "Bring back",
+  discard: "Discard copy",
+  readDisk: "Read the disk again",
+  reading: "Waiting for the worker to read the disk.",
+  readFailed: "The last reading of the disk failed:",
+  askedAgain: "Someone asked for it again: it may be downloaded once more.",
+  unfinished: "Unfinished copy; the original may still be in the library.",
+  unfinishedStarted: "Unfinished: the deletion of the original had started.",
+  unreadable: "Manifests that cannot be read",
   forbidden: "Not allowed",
   forbiddenWhy:
     "The page was open too long, or the request did not come from freezarr.",
@@ -184,6 +355,9 @@ const en: Texts = {
       "Another link is left on the disk, probably among the downloads: deleting does " +
       `not free ${format.size(bytes)} until it is removed.`,
     download_in_progress: () => "The queue has a download of this title.",
+    season_airing: ({ seasons }, format) =>
+      `If new episodes of ${seasons.length === 1 ? "season" : "seasons"} ` +
+      `${format.list(seasons.map((n) => format.number(n)))} come out, they will not be downloaded.`,
 
     jellyfin_not_updated: () =>
       "Jellyfin has not shown the change yet. It will after its next library scan.",
@@ -283,6 +457,110 @@ const es: Texts = {
   language: "Idioma",
   library: "Biblioteca",
   libraryEmpty: "Todavía no hay nada que mostrar.",
+  jobs: "Pedidos",
+  archived: "Archivados",
+  noJobs: "Todavía no se ha pedido nada.",
+  noArchived: "No hay nada archivado.",
+  header: {
+    never: "El ejecutor no se ha conectado nunca",
+    seen: (ago) => `Ejecutor visto ${ago}`,
+    free: (size) => `${size} libres en el disco`,
+    noDisk: "El disco de archivo no está conectado",
+    diskUnknown: "Espacio libre desconocido",
+    awaiting: (count, format) =>
+      count === 1
+        ? "1 pedido espera tu confirmación"
+        : `${format.number(count)} pedidos esperan tu confirmación`,
+    outdated: {
+      web: "El ejecutor y la web son de versiones distintas: actualiza la web",
+      worker:
+        "El ejecutor y la web son de versiones distintas: actualiza el ejecutor",
+    },
+  },
+  search: "Buscar",
+  sortBy: "Ordenar por",
+  sorts: { size: "Tamaño", name: "Nombre" },
+  apply: "Mostrar",
+  noMatch: "Ningún título coincide.",
+  movies: "Películas",
+  series: "Series",
+  season: (number, format) =>
+    number === 0 ? "Especiales" : `Temporada ${format.number(number)}`,
+  seasonList: (numbers, format) =>
+    `${numbers.length === 1 ? "temporada" : "temporadas"} ` +
+    format.list(numbers.map((n) => format.number(n))),
+  episodes: (count, format) =>
+    `${format.number(count)} ${count === 1 ? "episodio" : "episodios"}`,
+  onAir: "En emisión",
+  archive: "Archivar",
+  chooseSeason: "Elige al menos una temporada.",
+  openJob: "Está en un pedido abierto",
+  appDown: (why) => `${why} Sus títulos no se muestran.`,
+  kinds: {
+    archive: "Archivar",
+    restore: "Desarchivar",
+    discard: "Descartar copia",
+  },
+  waiting: "Esperando:",
+  paused: "En pausa: el equipo del disco está ocupado",
+  phases: {
+    listing: "Listando",
+    copying: "Copiando",
+    verifying: "Verificando",
+    deleting: "Borrando",
+  },
+  progress: "Progreso",
+  done: (done, total) => `${done} de ${total}`,
+  left: (time) => `quedan unos ${time}`,
+  review: "Revisar y confirmar",
+  bringBack: "Devolver lo que falta",
+  retry: "Reintentar",
+  cancel: "Cancelar",
+  files: "Archivos",
+  noFiles: "Todavía no hay archivos en la lista.",
+  history: "Historial",
+  seasonsLabel: "Temporadas",
+  episodesLabel: "Episodios",
+  sizeLabel: "Tamaño",
+  confirm: {
+    archive: {
+      deletes: "Se borra el original de la biblioteca.",
+      stays:
+        "Quedará una sola copia, en el disco; no es un backup. El título queda en la app, sin monitorizar.",
+      list: "Archivos que se borrarán de la biblioteca",
+      button: (title) => `Borrar el original de ${title}`,
+    },
+    restore: {
+      deletes: "Se borra la copia del disco.",
+      stays: "El título queda en la biblioteca, donde se devolvió.",
+      list: "Archivos que se borrarán del disco",
+      button: (title) => `Borrar la copia de ${title}`,
+    },
+    discard: {
+      deletes: "Se borra la copia del disco.",
+      stays: "La biblioteca queda como está.",
+      list: "Archivos que se borrarán del disco",
+      button: (title) => `Borrar la copia de ${title}`,
+    },
+  },
+  otherFiles: (count, format) =>
+    count === 1
+      ? "1 de los archivos no es un video que la app conozca, como un subtítulo."
+      : `${format.number(count)} de los archivos no son videos que la app conozca, como los subtítulos.`,
+  replaced: "Videos de la copia que solo tiene el disco",
+  instead: "Lo que la biblioteca tiene en su lugar",
+  differ: "La biblioteca tiene otro contenido en estos",
+  missing: "Solo el disco tiene estos: borrarlos es definitivo",
+  notNow: "Ahora no",
+  restore: "Desarchivar",
+  discard: "Descartar copia",
+  readDisk: "Volver a leer el disco",
+  reading: "Esperando a que el ejecutor lea el disco.",
+  readFailed: "La última lectura del disco falló:",
+  askedAgain: "Alguien lo volvió a pedir; se puede descargar de nuevo.",
+  unfinished: "Copia sin terminar; el original puede seguir en la biblioteca.",
+  unfinishedStarted: "Sin terminar: el borrado del original ya empezó.",
+  unreadable: "Manifiestos que no se pueden leer",
   forbidden: "No permitido",
   forbiddenWhy:
     "La página llevaba demasiado tiempo abierta, o la petición no venía de freezarr.",
@@ -374,6 +652,9 @@ const es: Texts = {
       "Queda otro enlace en el disco, seguramente en descargas: borrar no libera " +
       `${format.size(bytes)} hasta quitarlo.`,
     download_in_progress: () => "La cola tiene una descarga de este título.",
+    season_airing: ({ seasons }, format) =>
+      `Si salen episodios nuevos de ${seasons.length === 1 ? "la temporada" : "las temporadas"} ` +
+      `${format.list(seasons.map((n) => format.number(n)))}, no se descargarán.`,
 
     jellyfin_not_updated: () =>
       "Jellyfin todavía no muestra el cambio. Lo hará en su próximo escaneo de la biblioteca.",

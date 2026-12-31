@@ -7,17 +7,27 @@ import type { SchemaVersion } from "./SchemaVersion";
 import type { UnitKind } from "./UnitKind";
 import type { UnitPath } from "./UnitPath";
 
-export type Manifest = { schema: SchemaVersion, status: ManifestStatus, 
-/**
- * Set before the first original is deleted, by the web or by hand, and never unset: from
- * then on the copy may be the only one of some file, whatever `status` says.
- */
-release_started: boolean, unit: UnitPath, kind: UnitKind, 
-/**
- * Empty, like `year` and `ids`, after archiving by hand.
- */
-title: string, year: number | null, season: number | null, ids: Ids, archived_at: string, files: Array<ManifestFile>, 
-/**
- * Unknown until the original is cleaned.
- */
-monitoring: Monitoring | null, };
+export type Manifest = {
+  schema: SchemaVersion;
+  status: ManifestStatus;
+  /**
+   * Set before the first original is deleted, by the web or by hand, and never unset: from
+   * then on the copy may be the only one of some file, whatever `status` says.
+   */
+  release_started: boolean;
+  unit: UnitPath;
+  kind: UnitKind;
+  /**
+   * Empty, like `year` and `ids`, after archiving by hand.
+   */
+  title: string;
+  year: number | null;
+  season: number | null;
+  ids: Ids;
+  archived_at: string;
+  files: Array<ManifestFile>;
+  /**
+   * Unknown until the original is cleaned.
+   */
+  monitoring: Monitoring | null;
+};

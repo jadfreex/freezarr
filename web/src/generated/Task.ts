@@ -5,8 +5,32 @@ import type { DeleteUnit } from "./DeleteUnit";
 import type { SourceUnit } from "./SourceUnit";
 import type { UnitRef } from "./UnitRef";
 
-export type Task = { "kind": "inspect", id: number, job_id: number, units: Array<UnitRef>, } | { "kind": "archive_copy", id: number, job_id: number, units: Array<CopyUnit>, } | { "kind": "recheck_source", id: number, job_id: number, units: Array<SourceUnit>, rehash: boolean, 
-/**
- * To go on with a deletion of the originals that started: some may be gone already.
- */
-release_started: boolean, } | { "kind": "clean_source", id: number, job_id: number, units: Array<CleanUnit>, } | { "kind": "restore_copy", id: number, job_id: number, units: Array<UnitRef>, } | { "kind": "delete_archive", id: number, job_id: number, units: Array<DeleteUnit>, rehash: boolean, } | { "kind": "list_archives", id: number, job_id: number | null, };
+export type Task =
+  | { kind: "inspect"; id: number; job_id: number; units: Array<UnitRef> }
+  | { kind: "archive_copy"; id: number; job_id: number; units: Array<CopyUnit> }
+  | {
+      kind: "recheck_source";
+      id: number;
+      job_id: number;
+      units: Array<SourceUnit>;
+      rehash: boolean;
+      /**
+       * To go on with a deletion of the originals that started: some may be gone already.
+       */
+      release_started: boolean;
+    }
+  | {
+      kind: "clean_source";
+      id: number;
+      job_id: number;
+      units: Array<CleanUnit>;
+    }
+  | { kind: "restore_copy"; id: number; job_id: number; units: Array<UnitRef> }
+  | {
+      kind: "delete_archive";
+      id: number;
+      job_id: number;
+      units: Array<DeleteUnit>;
+      rehash: boolean;
+    }
+  | { kind: "list_archives"; id: number; job_id: number | null };

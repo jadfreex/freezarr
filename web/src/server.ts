@@ -33,6 +33,7 @@ import {
 } from "./jobs/actions";
 import { connectApps, type Context } from "./jobs/context";
 import { idOf, newJobForm } from "./jobs/forms";
+import { jobById } from "./jobs/store";
 import { Runner } from "./jobs/runner";
 import { poll, progress, result } from "./jobs/worker-api";
 import {
@@ -42,9 +43,13 @@ import {
   savedLanguage,
   saveLanguage,
 } from "./language";
+import { archivedPage, monitoredAgain } from "./pages/archived";
+import { headerOf } from "./pages/header";
+import { confirmationPage, jobPage, jobsPage } from "./pages/jobs";
 import { problemPage, type View, viewIn } from "./pages/layout";
-import { libraryPage } from "./pages/library";
+import { libraryCache, libraryPage } from "./pages/library";
 import { loginPage } from "./pages/login";
+import { statusBlock } from "./pages/status";
 import { phrase } from "./texts";
 
 export interface Deps {
@@ -136,7 +141,7 @@ const redirect = (to: string, cookie?: string) =>
 
 /** The chosen language, or else the one that the browser asks for, or else English. */
 function viewOf(deps: Deps, request: Request, session?: Session): View {
-  const { config, db, csrfLifetime } = deps;
+  const { config, db, csrfLifetime, now = Date.now } = deps;
   let saved: Language | null = null;
   try {
     saved = savedLanguage(db);
@@ -147,6 +152,8 @@ function viewOf(deps: Deps, request: Request, session?: Session): View {
     saved ?? acceptedLanguage(request.headers.get("accept-language")) ?? "en",
     config.timeZone,
     session && csrfToken(config.sessionSecret, session, csrfLifetime),
+    // The time of the jobs, which is the one the worker is seen with.
+    session && headerOf(db, deps.jobs?.clock.now() ?? now()),
   );
 }
 
@@ -172,6 +179,34 @@ export function routes(deps: Deps): Routes {
   const jobs = deps.jobs ?? jobsContext(config, db);
   const throttle = new LoginThrottle(now);
   const stylesheet = Bun.file(join(import.meta.dir, "../public/app.css"));
+  const script = Bun.file(join(import.meta.dir, "../public/app.js"));
+  const library = libraryCache(jobs);
+
+  /** A public file, always revalidated. */
+  const file = (body: Bun.BunFile, type: string): { GET: Route } => ({
+    GET: {
+      access: "public",
+      handle: () =>
+        new Response(body, {
+          headers: {
+            "Content-Type": `${type}; charset=utf-8`,
+            "Cache-Control": "no-cache",
+          },
+        }),
+    },
+  });
+
+  /** The page of a job, or of a part of it; `null` if there is no such thing. */
+  const ofJob = (
+    render: (view: View, id: number) => Response | null,
+  ): Route => ({
+    access: "session",
+    handle(session, _form, request) {
+      const view = viewOf(deps, request, session);
+      const id = idOf(request.params["id"]);
+      return (id === null ? null : render(view, id)) ?? notFound(view);
+    },
+  });
 
   /** A form about the job of the path. */
   const aboutJob = (
@@ -205,8 +240,17 @@ export function routes(deps: Deps): Routes {
     "/": {
       GET: {
         access: "session",
-        handle: (session, _form, request) =>
-          page(libraryPage(viewOf(deps, request, session))),
+        async handle(session, _form, request) {
+          const query = new URL(request.url, "http://localhost").searchParams;
+          const found = await library();
+          const view = viewOf(deps, request, session);
+          return page(
+            libraryPage(view, db, found, {
+              search: query.get("q") ?? "",
+              sort: query.get("sort") === "name" ? "name" : "size",
+            }),
+          );
+        },
       },
     },
     "/login": {
@@ -255,12 +299,30 @@ export function routes(deps: Deps): Routes {
       },
     },
     "/jobs": {
+      GET: {
+        access: "session",
+        handle: (session, _form, request) =>
+          page(jobsPage(viewOf(deps, request, session), db, jobs.clock.now())),
+      },
       POST: {
         access: "session",
         async handle(session, form, request) {
           const view = viewOf(deps, request, session);
           const asked = newJobForm(form);
-          if (asked === null) return badRequest(view);
+          if (asked === null) {
+            // A series without a season ticked, which a browser sends like that.
+            const none = form.get("media") === "series" && !form.has("season");
+            return none
+              ? page(
+                  problemPage(
+                    view,
+                    view.texts.badRequest,
+                    view.texts.chooseSeason,
+                  ),
+                  400,
+                )
+              : badRequest(view);
+          }
           if (asked.kind === "archive") {
             const { media, appId, seasons } = asked;
             const made = await createArchive(jobs, media, appId, seasons);
@@ -272,12 +334,41 @@ export function routes(deps: Deps): Routes {
         },
       },
     },
-    "/jobs/:id/confirm": aboutJob((id, form) =>
-      confirmJob(jobs, id, form.get("selection_hash") ?? ""),
-    ),
+    "/jobs/:id": {
+      GET: ofJob((view, id) => {
+        const found = jobPage(view, db, id, jobs.clock.now());
+        return found && page(found);
+      }),
+    },
+    "/jobs/:id/fragment": {
+      GET: ofJob((view, id) => {
+        const job = jobById(db, id);
+        return job && page(statusBlock(view, db, job, jobs.clock.now()));
+      }),
+    },
+    "/jobs/:id/confirm": {
+      GET: ofJob((view, id) => {
+        const found = confirmationPage(view, db, id);
+        if (found !== null) return page(found);
+        return jobById(db, id) && redirect(`/jobs/${id}`);
+      }),
+      ...aboutJob((id, form) =>
+        confirmJob(jobs, id, form.get("selection_hash") ?? ""),
+      ),
+    },
     "/jobs/:id/cancel": aboutJob((id) => cancelJob(jobs, id)),
     "/jobs/:id/retry": aboutJob((id) => retryJob(jobs, id)),
     "/jobs/:id/bring-back": aboutJob((id) => bringBack(jobs, id)),
+    "/archived": {
+      GET: {
+        access: "session",
+        async handle(session, _form, request) {
+          const monitored = await monitoredAgain(jobs);
+          const view = viewOf(deps, request, session);
+          return page(archivedPage(view, db, monitored));
+        },
+      },
+    },
     "/archived/read": {
       POST: {
         access: "session",
@@ -305,18 +396,8 @@ export function routes(deps: Deps): Routes {
         },
       },
     },
-    "/app.css": {
-      GET: {
-        access: "public",
-        handle: () =>
-          new Response(stylesheet, {
-            headers: {
-              "Content-Type": "text/css; charset=utf-8",
-              "Cache-Control": "no-cache",
-            },
-          }),
-      },
-    },
+    "/app.css": file(stylesheet, "text/css"),
+    "/app.js": file(script, "text/javascript"),
   };
 }
 

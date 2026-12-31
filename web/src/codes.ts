@@ -56,6 +56,8 @@ export interface Codes {
   torrent_in_client: { bytes: number };
   link_left: { bytes: number };
   download_in_progress: Record<never, never>;
+  /** Seasons that may still get new episodes. */
+  season_airing: { seasons: number[] };
 
   jellyfin_not_updated: { detail: string | null };
   jellyfin_not_shown: Record<never, never>;
@@ -82,7 +84,8 @@ export interface Codes {
   copy_unreadable: { unit: string; detail: string | null };
 
   // What happened to a job, and what else is worth a warning.
-  asked: Record<never, never>;
+  /** `episodes` is how many episodes have a file in what was asked about. */
+  asked: { episodes?: number };
   confirmed: Record<never, never>;
   cancelled: Record<never, never>;
   retried: Record<never, never>;

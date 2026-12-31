@@ -4,12 +4,15 @@ import type { RelPath } from "./RelPath";
 import type { UnitMeta } from "./UnitMeta";
 import type { UnitPath } from "./UnitPath";
 
-export type CopyUnit = { unit: UnitPath, meta: UnitMeta, 
-/**
- * The files the app knows as videos, relative to the unit.
- */
-tracked: Array<RelPath>, 
-/**
- * What `inspect` returned.
- */
-files: Array<FileInfo>, };
+export type CopyUnit = {
+  unit: UnitPath;
+  meta: UnitMeta;
+  /**
+   * The files the app knows as videos, relative to the unit.
+   */
+  tracked: Array<RelPath>;
+  /**
+   * What `inspect` returned.
+   */
+  files: Array<FileInfo>;
+};

@@ -5,4 +5,10 @@ import type { UnitKind } from "./UnitKind";
 /**
  * What the manifest says about a unit, as the app knows it.
  */
-export type UnitMeta = { kind: UnitKind, title: string, year: number | null, season: number | null, ids: Ids, };
+export type UnitMeta = {
+  kind: UnitKind;
+  title: string;
+  year: number | null;
+  season: number | null;
+  ids: Ids;
+};

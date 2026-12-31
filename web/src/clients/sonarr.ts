@@ -11,6 +11,8 @@ export interface Season {
   bytes: number;
   /** How many episodes have a file. */
   files: number;
+  /** When its next monitored episode airs, if Sonarr knows. */
+  nextAiring: string | null;
 }
 
 export interface Series {
@@ -23,6 +25,8 @@ export interface Series {
   tmdbId: number | null;
   imdbId: string | null;
   monitored: boolean;
+  /** `continuing`, `ended`… as Sonarr says it. */
+  status: string | null;
   seasons: Season[];
 }
 
@@ -43,6 +47,21 @@ export interface Episode {
   fileId: number | null;
 }
 
+/**
+ * Whether new episodes of a season may still come: Sonarr has a date for one, or the series goes
+ * on and it is its last season. The specials, season 0, are never the last one.
+ */
+export function airing(series: Series, number: number): boolean {
+  const season = series.seasons.find((s) => s.number === number);
+  if (season === undefined) return false;
+  if (season.nextAiring !== null) return true;
+  return (
+    series.status === "continuing" &&
+    number > 0 &&
+    series.seasons.every((s) => s.number <= number)
+  );
+}
+
 export function sonarr(config: App, options?: ArrOptions) {
   const api = arr("sonarr", config, options);
   const { object, list, text, count, flag, id, name } = api;
@@ -53,9 +72,9 @@ export function sonarr(config: App, options?: ArrOptions) {
       monitored,
       statistics = null,
     } = object(value, "series.seasons[]");
-    const { sizeOnDisk, episodeFileCount } =
+    const { sizeOnDisk, episodeFileCount, nextAiring } =
       statistics === null
-        ? { sizeOnDisk: 0, episodeFileCount: 0 }
+        ? { sizeOnDisk: 0, episodeFileCount: 0, nextAiring: null }
         : object(statistics, "series.seasons[].statistics");
     return {
       number: count(seasonNumber, "series.seasons[].seasonNumber"),
@@ -65,6 +84,7 @@ export function sonarr(config: App, options?: ArrOptions) {
         episodeFileCount,
         "series.seasons[].statistics.episodeFileCount",
       ),
+      nextAiring: typeof nextAiring === "string" ? nextAiring : null,
     };
   };
 
@@ -81,6 +101,7 @@ export function sonarr(config: App, options?: ArrOptions) {
           tmdbId: id(found["tmdbId"], "series[].tmdbId"),
           imdbId: name(found["imdbId"], "series[].imdbId"),
           monitored: flag(found["monitored"], "series[].monitored"),
+          status: typeof found["status"] === "string" ? found["status"] : null,
           seasons: list(found["seasons"], "series[].seasons").map(season),
         };
       });

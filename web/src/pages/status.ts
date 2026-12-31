@@ -1,0 +1,104 @@
+// How a job stands: its state, what it waits for and how far its task is. The job's page, the
+// list of jobs and the fragment that refreshes them show the same.
+
+import type { Database } from "bun:sqlite";
+
+import { type Html, html } from "../html";
+import { type KeptProgress, progressOf } from "../jobs/progress";
+import type { Job } from "../jobs/store";
+import { phrase } from "../texts";
+import { outdated } from "./header";
+import type { View } from "./layout";
+
+/** A report older than this says nothing of the speed there is now. */
+const FRESH_MS = 30_000;
+
+/** While it may move by itself: it is worth asking again. */
+export const isActive = (job: Job): boolean =>
+  !["done", "failed", "cancelled", "awaiting_confirmation"].includes(job.state);
+
+function waiting(view: View, job: Job): Html | false {
+  const { texts, language, format } = view;
+  if (job.waitReason === null) return false;
+  const behind =
+    job.waitReason === "worker_offline" ? outdated(view.header) : null;
+  const why =
+    behind !== null
+      ? texts.header.outdated[behind]
+      : texts.waits[job.waitReason];
+  const detail =
+    behind === null && job.waitData !== null
+      ? phrase(language, format, job.waitData)
+      : null;
+  return html`<p class="wait">
+    <strong>${texts.waiting}</strong> ${why}. ${detail !== null && detail}
+  </p>`;
+}
+
+function paused(view: View, why: string): Html {
+  return html`<p class="wait">
+    <strong>${view.texts.paused}</strong>
+    <small lang="en">${why}</small>
+  </p>`;
+}
+
+function moving(view: View, progress: KeptProgress, now: number): Html {
+  const { texts, format } = view;
+  const { phase, bytes_done: done, bytes_total: total, file } = progress;
+  const speed =
+    progress.busy === null && now - progress.at <= FRESH_MS
+      ? progress.rate
+      : null;
+  return html`<p>
+      ${texts.phases[phase]}
+      ${file !== null && html`<span class="path">${file}</span>`}
+    </p>
+    ${progress.busy !== null && paused(view, progress.busy)}
+    ${
+      total > 0 &&
+      html`<p>
+        <progress
+          max="${total}"
+          value="${done}"
+          aria-label="${texts.progress}"
+        ></progress>
+        ${texts.done(format.size(done), format.size(total))}
+        ${
+          speed !== null &&
+          html`<span class="speed">${format.rate(speed)}</span>
+            <span class="eta"
+              >${texts.left(format.duration((total - done) / speed))}</span
+            >`
+        }
+      </p>`
+    }`;
+}
+
+export function statusBlock(
+  view: View,
+  db: Database,
+  job: Job,
+  now: number,
+): Html {
+  const { texts, language, format } = view;
+  const progress = isActive(job) ? progressOf(db, job.id) : null;
+  const detail =
+    job.error !== null && "detail" in job.error.data
+      ? job.error.data.detail
+      : null;
+  return html`<div
+    class="job-status"
+    data-fragment="/jobs/${job.id}/fragment"
+    data-state="${job.state}"
+    ${isActive(job) && html`data-live`}
+  >
+    <p class="state state-${job.state}">${texts.states[job.state]}</p>
+    ${waiting(view, job)}
+    ${
+      job.error !== null &&
+      html`<p class="error">${phrase(language, format, job.error)}</p>
+        ${detail !== null && html`<p class="detail" lang="en">${detail}</p>`}`
+    }
+    ${progress !== null && job.waitReason !== "worker_offline" && moving(view, progress, now)}
+  </div>`;
+}

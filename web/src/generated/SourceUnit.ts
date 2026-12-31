@@ -2,8 +2,10 @@
 import type { FileInfo } from "./FileInfo";
 import type { UnitPath } from "./UnitPath";
 
-export type SourceUnit = { unit: UnitPath, 
-/**
- * With `sha256`.
- */
-files: Array<FileInfo>, };
+export type SourceUnit = {
+  unit: UnitPath;
+  /**
+   * With `sha256`.
+   */
+  files: Array<FileInfo>;
+};

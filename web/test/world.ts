@@ -61,7 +61,8 @@ export interface FakeSeries {
   year: number;
   folder: string;
   tvdbId: number;
-  seasons: { number: number; monitored: boolean }[];
+  seasons: { number: number; monitored: boolean; nextAiring?: string }[];
+  status?: string;
   episodes: {
     id: number;
     season: number;
@@ -233,7 +234,8 @@ export class World {
       path: this.full(folder),
       tvdbId,
       monitored: true,
-      seasons: series.seasons.map(({ number, monitored }) => ({
+      ...(series.status !== undefined && { status: series.status }),
+      seasons: series.seasons.map(({ number, monitored, nextAiring }) => ({
         seasonNumber: number,
         monitored,
         statistics: {
@@ -242,6 +244,7 @@ export class World {
             .reduce((sum, f) => sum + this.sizeOf(f.path), 0),
           episodeFileCount: series.files.filter((f) => f.season === number)
             .length,
+          ...(nextAiring !== undefined && { nextAiring }),
         },
       })),
     };
