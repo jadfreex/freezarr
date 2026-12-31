@@ -22,9 +22,9 @@ url = "https://freezarr.example.com"
 token_file = "/home/user/.config/freezarr/token"  # must be readable only by its owner
 poll_seconds = 10
 
-[busy]
-user_units = []              # systemd user units that make the worker wait
-idle_commands = []           # argument lists; an exit status other than 0 means busy
+[busy]                       # while the machine is busy, the daemon takes no task and copies wait
+user_units = []              # systemd user units; busy while one of them is running
+idle_commands = []           # ["program", "argument"] lists; a status other than 0 means busy
 
 [power]
-inhibit_sleep = true
+inhibit_sleep = true         # keep this machine awake during a task, with systemd-inhibit
