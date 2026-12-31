@@ -181,4 +181,10 @@ fn no_terminal_is_given() {
             "{key}: {said}"
         );
     }
+
+    // As the worker connects: no warning about a terminal that nobody needs.
+    let output = ssh_with("limited", &[], &[]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("Pseudo-terminal"), "{said}");
 }
