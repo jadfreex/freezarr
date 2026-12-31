@@ -354,6 +354,23 @@ function seen(
 }
 
 /**
+ * A worker of another protocol is remembered, to say why its jobs wait, and said once in the log
+ * with the side to update. It gets no tasks.
+ */
+function otherProtocol(ctx: Context, theirs: number): void {
+  const before = ctx.db.query("SELECT protocol FROM worker").get() as {
+    protocol: number;
+  } | null;
+  if (before?.protocol !== theirs) {
+    const behind = theirs > PROTOCOL ? "web" : "worker";
+    ctx.log(
+      `freezarr: the worker speaks protocol ${theirs} and this web ${PROTOCOL}: update the ${behind}`,
+    );
+  }
+  seen(ctx, theirs, "", null, null);
+}
+
+/**
  * The next task, marked as taken: the same one until it has a result. The day after which a copy is
  * read again is counted now, not when the task was made, as the worker may have been off since then. A recheck or a
  * deletion of a copy that got old reads it again too. A `clean_source` has no way to ask for
@@ -393,8 +410,7 @@ export async function poll(ctx: Context, request: Request): Promise<Response> {
     message = await read(request, parsePollRequest);
   } catch (error) {
     if (!(error instanceof ProtocolMismatch)) throw error;
-    // It is remembered, to say why its jobs wait. It gets no tasks.
-    seen(ctx, error.theirs, "", null, null);
+    otherProtocol(ctx, error.theirs);
     return json(none, 426);
   }
   if (message === null) return invalid();
