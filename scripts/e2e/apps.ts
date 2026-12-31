@@ -1014,7 +1014,7 @@ https://localhost:${this.ports.caddy} {
     await this.jellyfinListsTheFiles();
     const fingerprint = await this.startLibraryHost();
     this.ports.caddy = this.free();
-    // The alias of deploy/compose.example.yml. Until the web is installed it answers 502.
+    // The name of the service in deploy/compose.example.yml. Until the web is installed it answers 502.
     await this.startCaddy("freezarr:8080");
     await until("the proxy to answer", async () =>
       (await fetch(`${this.webUrl()}/healthz`, this.tls())).status === 502,

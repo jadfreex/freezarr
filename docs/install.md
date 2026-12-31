@@ -118,7 +118,7 @@ printf '%s' "$PASSWORD" | docker run --rm -i --network none freezarr-web:0.1.0 b
 unset PASSWORD
 ```
 
-Without a terminal, or in another shell, write the password to a file and give it as the input instead; then delete the file:
+Without a terminal, or in another shell, write the password to a file and give it as the input instead; then delete the file. One line break at the end of the file, such as the one an editor or `echo` adds, is not part of the password, so there is nothing to strip. Anything else in the file is part of it, spaces and further lines included:
 
 ```bash
 docker run --rm -i --network none freezarr-web:0.1.0 bun src/hash-password.ts < password.txt > password_hash
