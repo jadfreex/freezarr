@@ -167,6 +167,16 @@ export async function house(options: Options = {}) {
     return send(path, [["_csrf", session.csrf], ...form], session.cookie);
   };
 
+  /** A page as the signed-in browser reads it. */
+  const get = async (path: string) => {
+    session ??= await signIn();
+    const response = await request(path, {
+      headers: { cookie: session.cookie },
+    });
+    const location = response.headers.get("location");
+    return { status: response.status, location, text: await response.text() };
+  };
+
   /** Posts a form that has to make or change a job, and returns its id. */
   const ask = async (path: string, form: [string, string][] = []) => {
     const { status, location, text } = await post(path, form);
@@ -205,6 +215,7 @@ export async function house(options: Options = {}) {
     job,
     tick,
     until,
+    get,
     post,
     ask,
     confirm,

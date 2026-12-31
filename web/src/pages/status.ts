@@ -62,7 +62,7 @@ function moving(view: View, progress: KeptProgress, now: number): Html {
           value="${done}"
           aria-label="${texts.progress}"
         ></progress>
-        ${texts.done(format.size(done), format.size(total))}
+        ${texts.done(format.fileSize(done), format.fileSize(total))}
         ${
           speed !== null &&
           html`<span class="speed">${format.rate(speed)}</span>
