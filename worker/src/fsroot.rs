@@ -452,8 +452,11 @@ mod tests {
     fn nothing_is_opened_outside_the_root() {
         let (dir, root) = sandbox();
         for (path, errno) in escapes(&dir) {
-            let opened = root.open_beneath(&path, OFlags::RDONLY);
-            assert_eq!(opened.unwrap_err(), errno, "{path}");
+            let refused = root.open_beneath(&path, OFlags::RDONLY).unwrap_err();
+            // Of a `..`, openat2 cannot be sure while something on the system is being renamed,
+            // and then it says so instead. The path is refused all the same.
+            let unsure = refused == Errno::AGAIN && path.split('/').any(|part| part == "..");
+            assert!(refused == errno || unsure, "{path}: {refused}");
             assert!(root.open_file(&path).is_err(), "{path}");
         }
     }
