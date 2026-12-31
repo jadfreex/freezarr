@@ -1,5 +1,6 @@
 // The web server: its routes, what each one asks for and the headers of every answer.
 
+import type { BunRequest } from "bun";
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -35,6 +36,8 @@ export interface Deps {
 /** A form is the only body that a browser sends here. */
 const FORM_LIMIT = 16 * 1024;
 const WORKER_PREFIX = "/api/worker/";
+/** The longest body is the worker's, with every manifest of the disk. */
+const BODY_LIMIT = 16 * 1024 * 1024;
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -52,7 +55,7 @@ export type Route =
   | {
       access: "public";
       handle(
-        request: Request,
+        request: BunRequest,
         form: URLSearchParams,
       ): Response | Promise<Response>;
     }
@@ -61,8 +64,12 @@ export type Route =
       handle(
         session: Session,
         form: URLSearchParams,
-        request: Request,
+        request: BunRequest,
       ): Response | Promise<Response>;
+    }
+  | {
+      access: "worker";
+      handle(request: BunRequest): Response | Promise<Response>;
     };
 
 export type Routes = Record<string, Partial<Record<"GET" | "POST", Route>>>;
@@ -188,20 +195,27 @@ async function readForm(request: Request): Promise<URLSearchParams | null> {
   return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
 
+/** Without a usable `Host` header, `request.url` is the path alone. */
+const pathOf = ({ url }: Request): string =>
+  new URL(url.startsWith("/") ? `http://localhost${url}` : url).pathname;
+
 /** Everything that is checked before a handler runs, also for what has no route. */
 async function answer(
   deps: Deps,
   route: Route | undefined,
-  request: Request,
+  request: BunRequest,
 ): Promise<Response> {
   const { config, db, now = Date.now } = deps;
 
-  // The worker shows its token and nothing else: no cookie, origin or form. It has no
-  // routes yet.
-  if (new URL(request.url).pathname.startsWith(WORKER_PREFIX)) {
-    return fromWorker(request, config.workerToken)
-      ? plain(404, "not found")
-      : plain(401, "unauthorized", { "WWW-Authenticate": "Bearer" });
+  // The worker shows its token and nothing else: no cookie, origin or form. What a route is
+  // declared to be counts, and so does the path, also without a route.
+  if (route?.access === "worker" || pathOf(request).startsWith(WORKER_PREFIX)) {
+    if (!fromWorker(request, config.workerToken)) {
+      return plain(401, "unauthorized", { "WWW-Authenticate": "Bearer" });
+    }
+    return route?.access === "worker"
+      ? route.handle(request)
+      : plain(404, "not found");
   }
 
   const method = request.method === "HEAD" ? "GET" : request.method;
@@ -246,11 +260,12 @@ export function serve(
   const gate = (route?: Route) => async (request: Request) => {
     let response: Response;
     try {
-      response = await answer(deps, route, request);
+      // A handler only runs from a route, where the request has its parameters.
+      response = await answer(deps, route, request as BunRequest);
     } catch (error) {
       const { name, message } = error as Error;
-      const { pathname } = new URL(request.url);
-      log(`freezarr: ${request.method} ${pathname}: ${name}: ${message}`);
+      const path = pathOf(request);
+      log(`freezarr: ${request.method} ${path}: ${name}: ${message}`);
       response = page(problemPage(texts.broken), 500);
     }
     for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
@@ -263,6 +278,7 @@ export function serve(
     ...listen,
     // Otherwise an error page shows the code.
     development: false,
+    maxRequestBodySize: BODY_LIMIT,
     routes: Object.fromEntries(
       Object.entries(table).map(([path, methods]) => [
         path,

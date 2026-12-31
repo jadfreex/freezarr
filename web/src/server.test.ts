@@ -302,6 +302,68 @@ test("the token of the worker opens no page and a cookie does not open its API",
   }
 });
 
+test("a worker route asks for the token, whatever its path or a session", async () => {
+  let ran = 0;
+  const handle = () => new Response(`${++ran}`);
+  const table = routes(deps);
+  table["/api/worker/tasks/:id/progress"] = {
+    POST: { access: "worker", handle },
+  };
+  table["/elsewhere"] = { POST: { access: "worker", handle } };
+  // Declared by mistake under the prefix of the worker: nothing reaches it.
+  table["/api/worker/page"] = { GET: { access: "session", handle } };
+  listen({}, table);
+  const { cookie, csrf } = await signIn();
+  const authorization = `Bearer ${WORKER_TOKEN}`;
+
+  for (const path of ["/api/worker/tasks/7/progress", "/elsewhere"]) {
+    for (const sent of [{}, { cookie }, { cookie, form: { _csrf: csrf } }]) {
+      const answer = await send(path, { method: "POST", ...sent });
+      expect(answer.status).toBe(401);
+    }
+  }
+  expect((await send("/api/worker/page", { cookie })).status).toBe(401);
+  expect((await send("/api/worker/page", { authorization })).status).toBe(404);
+  expect(ran).toBe(0);
+
+  const worker = { method: "POST", authorization, origin: null };
+  expect((await send("/api/worker/tasks/7/progress", worker)).text).toBe("1");
+  expect((await send("/elsewhere", worker)).text).toBe("2");
+});
+
+test("a request without a Host header is answered like any other", async () => {
+  const raw = (path: string) =>
+    new Promise<string>((resolve, reject) => {
+      let got = "";
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port!,
+        socket: {
+          open(socket) {
+            socket.write(`GET ${path} HTTP/1.0\r\nConnection: close\r\n\r\n`);
+          },
+          data(_, chunk) {
+            got += chunk.toString();
+          },
+          close: () => resolve(got),
+          error: (_, error) => reject(error),
+        },
+      }).catch(reject);
+    });
+  for (const [path, status] of [
+    ["/healthz", "200"],
+    ["/", "303"],
+    ["/nothing", "303"],
+    ["/api/worker/poll", "401"],
+    ["//api/worker/poll", "303"],
+  ] as const) {
+    const answer = await raw(path);
+    expect([path, answer.split(" ")[1]]).toEqual([path, status]);
+    expect(answer.toLowerCase()).toContain("content-security-policy");
+  }
+  expect(logged).toEqual([]);
+});
+
 test("every answer carries the security headers, and the pages are not kept", async () => {
   const { cookie } = await signIn();
   const answers = [
