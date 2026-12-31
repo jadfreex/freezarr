@@ -24,6 +24,8 @@ export interface Texts {
   badRequest: string;
   tooLarge: string;
   broken: string;
+  /** Over the reason why something that was asked for is not done. */
+  refused: string;
   toStart: string;
   states: Record<JobState, string>;
   waits: Record<WaitReason, string>;
@@ -36,6 +38,8 @@ export interface Texts {
     confirm: Record<JobKind, (title: string) => string>;
     done: Record<JobKind, (title: string) => string>;
     failed: Record<JobKind, (title: string) => string>;
+    /** A confirmation no longer holds, and it will be asked again. */
+    changed: Record<JobKind, (title: string) => string>;
   };
 }
 
@@ -97,6 +101,7 @@ const en: Texts = {
   badRequest: "That request is not valid",
   tooLarge: "Too much was sent",
   broken: "Something went wrong",
+  refused: "That cannot be done",
   toStart: "Go to the start page",
   states: {
     queued: "Queued",
@@ -121,6 +126,7 @@ const en: Texts = {
     busy: "The worker is busy",
     seeding: "A torrent is still seeding",
     download_in_progress: "A download is in progress",
+    app_unreachable: "An app is not answering",
   },
   errors: errorsEn,
   codes: {
@@ -169,16 +175,65 @@ const en: Texts = {
       `${file} has more than one hard link, and the history does not say which torrent ` +
       "it came from. freezarr waits until it has only one.",
     torrent_active: ({ file, state }) =>
-      `The torrent of ${file} is not stopped (${state}).`,
+      `${file} has more than one hard link, and a torrent of this title is not stopped ` +
+      `(${state}).`,
     torrent_in_client: ({ bytes }, format) =>
       `The torrent is still in the client: deleting does not free ${format.size(bytes)} ` +
       "until it is removed there.",
     link_left: ({ bytes }, format) =>
       "Another link is left on the disk, probably among the downloads: deleting does " +
       `not free ${format.size(bytes)} until it is removed.`,
+    download_in_progress: () => "The queue has a download of this title.",
 
     jellyfin_not_updated: () =>
       "Jellyfin has not shown the change yet. It will after its next library scan.",
+    jellyfin_not_shown: () =>
+      "Jellyfin does not show this title: check JELLYFIN_PREFIX.",
+
+    app_missing: ({ app }) => `${apps[app]} is not configured.`,
+    already_archived: ({ unit }) =>
+      `${unit} is already archived: bring it back first.`,
+    unit_in_job: ({ unit }) => `${unit} is already in an open job.`,
+    not_archived: ({ unit }) => `There is no copy of ${unit} to work with.`,
+    confirmation_changed: () =>
+      "The list changed since the page was shown. Look at it again and confirm.",
+    too_late: () =>
+      "This job can no longer be cancelled: deleting has started, or it is over. A job " +
+      "that failed can be retried.",
+    not_failed: () => "Only a job that failed can be retried.",
+    title_missing: ({ media }) =>
+      media === "movie"
+        ? "The movie is not in Radarr. Add it first, without searching for downloads."
+        : "The series is not in Sonarr. Add it first, without searching for downloads.",
+    folder_moved: ({ library, copy }) =>
+      `Its folder in the library is now ${library}, and the copy is of ${copy}.`,
+    other_videos: ({ files }, format) =>
+      `The library has other videos of it: ${format.list(files)}. The copy on the disk ` +
+      "stays.",
+    videos_not_listed: ({ files }, format) =>
+      `The app has videos that the worker did not find: ${format.list(files)}. Check ` +
+      "that the library folder of the worker is the one of LIBRARY_PREFIX.",
+    release_left: ({ files }, format) =>
+      `The app still has files that were to be deleted: ${format.list(files)}.`,
+    not_recognized: ({ files }, format) =>
+      `The app does not recognize these videos: ${format.list(files)}.`,
+    videos_changed: ({ files }, format) =>
+      `The library does not have these videos as they were archived: ${format.list(files)}.`,
+    no_other_version: ({ files }, format) =>
+      "The library does not have these videos as they were archived, nor another " +
+      `version of them: ${format.list(files)}.`,
+    copy_missing: ({ unit }) => `The disk has no copy of ${unit}.`,
+    copy_unreadable: ({ unit }) => `The manifest of ${unit} cannot be read.`,
+
+    asked: () => "Asked for your confirmation.",
+    confirmed: () => "Confirmed.",
+    cancelled: () => "Cancelled.",
+    retried: () => "Retried.",
+    invalidated: () => "The confirmation no longer holds.",
+    leftover: ({ files }, format) =>
+      `Not deleted, because they were not on the list: ${format.list(files)}.`,
+    monitoring_unknown: ({ unit }) =>
+      `The monitoring of ${unit} is not known, and was left as it is.`,
   },
   notices: {
     titled: (title, seasons, format) =>
@@ -204,6 +259,14 @@ const en: Texts = {
       restore: (title) => `${title}: restoring failed.`,
       discard: (title) => `${title}: discarding the copy failed.`,
     },
+    changed: {
+      archive: (title) =>
+        `${title}: something changed after your confirmation. It will be asked again.`,
+      restore: (title) =>
+        `${title}: the copy was not deleted as confirmed. It is being checked again.`,
+      discard: (title) =>
+        `${title}: the copy was not discarded as confirmed. It is being checked again.`,
+    },
   },
 };
 
@@ -224,6 +287,7 @@ const es: Texts = {
   badRequest: "Esa petición no es válida",
   tooLarge: "Se envió demasiado",
   broken: "Algo ha fallado",
+  refused: "No se puede hacer",
   toStart: "Ir al inicio",
   states: {
     queued: "En cola",
@@ -248,6 +312,7 @@ const es: Texts = {
     busy: "El ejecutor está ocupado",
     seeding: "Un torrent sigue sembrando",
     download_in_progress: "Hay una descarga en curso",
+    app_unreachable: "Una app no responde",
   },
   errors: errorsEs,
   codes: {
@@ -297,16 +362,66 @@ const es: Texts = {
       `${file} tiene más de un enlace y el historial no dice de qué torrent vino. ` +
       "freezarr espera a que solo tenga uno.",
     torrent_active: ({ file, state }) =>
-      `El torrent de ${file} no está parado (${state}).`,
+      `${file} tiene más de un enlace y un torrent de este título no está parado ` +
+      `(${state}).`,
     torrent_in_client: ({ bytes }, format) =>
       `El torrent sigue en el cliente: borrar no libera ${format.size(bytes)} hasta ` +
       "quitarlo de ahí.",
     link_left: ({ bytes }, format) =>
       "Queda otro enlace en el disco, seguramente en descargas: borrar no libera " +
       `${format.size(bytes)} hasta quitarlo.`,
+    download_in_progress: () => "La cola tiene una descarga de este título.",
 
     jellyfin_not_updated: () =>
       "Jellyfin todavía no muestra el cambio. Lo hará en su próximo escaneo de la biblioteca.",
+    jellyfin_not_shown: () =>
+      "Jellyfin no muestra este título: revisa JELLYFIN_PREFIX.",
+
+    app_missing: ({ app }) => `${apps[app]} no está configurado.`,
+    already_archived: ({ unit }) =>
+      `${unit} ya está archivado: primero hay que traerlo.`,
+    unit_in_job: ({ unit }) => `${unit} ya está en un pedido abierto.`,
+    not_archived: ({ unit }) =>
+      `No hay ninguna copia de ${unit} con la que trabajar.`,
+    confirmation_changed: () =>
+      "La lista cambió desde que se mostró la página. Revísala otra vez y confirma.",
+    too_late: () =>
+      "Este pedido ya no se puede cancelar: el borrado empezó, o ya terminó. Si falló, " +
+      "se puede reintentar.",
+    not_failed: () => "Solo se puede reintentar un pedido que ha fallado.",
+    title_missing: ({ media }) =>
+      media === "movie"
+        ? "La película no está en Radarr. Agrégala primero, sin buscar descargas."
+        : "La serie no está en Sonarr. Agrégala primero, sin buscar descargas.",
+    folder_moved: ({ library, copy }) =>
+      `Su carpeta en la biblioteca ahora es ${library} y la copia es de ${copy}.`,
+    other_videos: ({ files }, format) =>
+      `La biblioteca tiene otros videos suyos: ${format.list(files)}. La copia del disco ` +
+      "se queda.",
+    videos_not_listed: ({ files }, format) =>
+      `La app tiene videos que el ejecutor no encontró: ${format.list(files)}. Revisa ` +
+      "que la carpeta de la biblioteca del ejecutor sea la de LIBRARY_PREFIX.",
+    release_left: ({ files }, format) =>
+      `La app todavía tiene archivos que había que borrar: ${format.list(files)}.`,
+    not_recognized: ({ files }, format) =>
+      `La app no reconoce estos videos: ${format.list(files)}.`,
+    videos_changed: ({ files }, format) =>
+      `La biblioteca no tiene estos videos como se archivaron: ${format.list(files)}.`,
+    no_other_version: ({ files }, format) =>
+      "La biblioteca no tiene estos videos como se archivaron, ni otra versión de " +
+      `ellos: ${format.list(files)}.`,
+    copy_missing: ({ unit }) => `El disco no tiene ninguna copia de ${unit}.`,
+    copy_unreadable: ({ unit }) => `El manifiesto de ${unit} no se puede leer.`,
+
+    asked: () => "Se pidió tu confirmación.",
+    confirmed: () => "Confirmado.",
+    cancelled: () => "Cancelado.",
+    retried: () => "Reintentado.",
+    invalidated: () => "La confirmación dejó de valer.",
+    leftover: ({ files }, format) =>
+      `No se borraron porque no estaban en la lista: ${format.list(files)}.`,
+    monitoring_unknown: ({ unit }) =>
+      `No se sabe qué monitorización tenía ${unit} y se dejó como está.`,
   },
   notices: {
     titled: (title, seasons, format) =>
@@ -331,6 +446,14 @@ const es: Texts = {
       archive: (title) => `${title}: no se pudo archivar.`,
       restore: (title) => `${title}: no se pudo desarchivar.`,
       discard: (title) => `${title}: no se pudo descartar la copia.`,
+    },
+    changed: {
+      archive: (title) =>
+        `${title}: algo cambió después de tu confirmación. Se pedirá otra vez.`,
+      restore: (title) =>
+        `${title}: la copia no se borró como se confirmó. Se está revisando.`,
+      discard: (title) =>
+        `${title}: la copia no se descartó como se confirmó. Se está revisando.`,
     },
   },
 };

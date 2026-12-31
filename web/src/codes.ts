@@ -16,7 +16,8 @@ export type WaitReason =
   | "no_space"
   | "busy"
   | "seeding"
-  | "download_in_progress";
+  | "download_in_progress"
+  | "app_unreachable";
 
 /** The data of each code. A `detail` is what the worker or an app said, in its own words. */
 export interface Codes {
@@ -54,8 +55,39 @@ export interface Codes {
   torrent_active: { file: string; state: string };
   torrent_in_client: { bytes: number };
   link_left: { bytes: number };
+  download_in_progress: Record<never, never>;
 
   jellyfin_not_updated: { detail: string | null };
+  jellyfin_not_shown: Record<never, never>;
+
+  // Why something that was asked for is not done, or why a job fails.
+  app_missing: { app: AppName };
+  already_archived: { unit: string };
+  unit_in_job: { unit: string };
+  not_archived: { unit: string };
+  confirmation_changed: Record<never, never>;
+  too_late: Record<never, never>;
+  not_failed: Record<never, never>;
+  title_missing: { media: "movie" | "series" };
+  folder_moved: { library: string; copy: string };
+  other_videos: { files: string[] };
+  videos_not_listed: { files: string[] };
+  release_left: { files: string[] };
+  not_recognized: { files: string[] };
+  videos_changed: { files: string[] };
+  no_other_version: { files: string[] };
+  copy_missing: { unit: string };
+  copy_unreadable: { unit: string; detail: string | null };
+
+  // What happened to a job, and what else is worth a warning.
+  asked: Record<never, never>;
+  confirmed: Record<never, never>;
+  cancelled: Record<never, never>;
+  retried: Record<never, never>;
+  /** `attempt` is the one that starts over, and its notice goes out once. */
+  invalidated: { attempt: number; detail: string | null };
+  leftover: { files: string[] };
+  monitoring_unknown: { unit: string };
 }
 
 export type Code = keyof Codes;

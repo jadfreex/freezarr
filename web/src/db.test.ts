@@ -137,8 +137,12 @@ test("a database of migration 1 reaches the current one with its data", () => {
   );
   fill(old);
   const taken = columnsOf(old);
-  // The one column that changes: the phrase of an event.
+  // The two columns that change: the phrase of an event and that of a failure.
   taken.set("events", ["id", "job_id", "at"]);
+  taken.set(
+    "jobs",
+    columns(old, "jobs").filter((name) => name !== "error_message"),
+  );
   const before = dump(old, taken);
   for (const [, rows] of before) expect(rows).toHaveLength(1);
   old.close();
@@ -153,6 +157,47 @@ test("a database of migration 1 reaches the current one with its data", () => {
   // They still hang from their job.
   db.run("DELETE FROM jobs");
   expect(db.query("SELECT * FROM events").all()).toEqual([]);
+});
+
+test("migration 3 keeps the data of a database of migration 2", () => {
+  const old = openDatabase(
+    join(dir, "freezarr.sqlite"),
+    MIGRATIONS.slice(0, 2),
+  );
+  fill(old);
+  old.run(`UPDATE jobs SET wait_reason = 'seeding', attempt = 3, selection_hash = 'aa',
+    confirmed_hash = 'bb', verified_at = 4, release_started_at = 5, updated_at = 6,
+    error_code = 'note', error_message = 'it broke'`);
+  const taken = columnsOf(old);
+  taken.set(
+    "jobs",
+    columns(old, "jobs").filter((name) => name !== "error_message"),
+  );
+  // It gets one more row: the phrase of the failure.
+  taken.delete("events");
+  const before = dump(old, taken);
+  for (const [, rows] of before) expect(rows).toHaveLength(1);
+  old.close();
+
+  const db = database();
+  expect(version(db)).toBe(MIGRATIONS.length);
+  expect(dump(db, taken)).toEqual(before);
+  expect(columns(db, "jobs")).not.toContain("error_message");
+  expect(
+    db.query("SELECT wait_data, error_data, jellyfin_seen FROM jobs").all(),
+  ).toEqual([{ wait_data: null, error_data: null, jellyfin_seen: null }]);
+  expect(
+    db.query("SELECT at, code, data FROM events ORDER BY id").all(),
+  ).toEqual([
+    { at: 1, code: "note", data: '{"text":"it\'s queued"}' },
+    { at: 6, code: "note", data: '{"text":"it broke"}' },
+  ]);
+  for (const column of ["wait_data", "error_data"]) {
+    expect(() => db.run(`UPDATE jobs SET ${column} = 'not json'`)).toThrow(
+      "CHECK",
+    );
+  }
+  expect(() => db.run("UPDATE jobs SET jellyfin_seen = 2")).toThrow("CHECK");
 });
 
 test("a later migration may rebuild a table without losing what hangs from it", () => {

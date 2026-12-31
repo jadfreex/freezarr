@@ -171,8 +171,21 @@ ALTER TABLE events_new RENAME TO events;
 CREATE INDEX events_job ON events (job_id);
 `;
 
+// The jobs: the data of a wait and of a failure, and whether Jellyfin showed the title
+// before it was deleted. A failure is a code with its data; a phrase that was kept is a note.
+const THIRD = `
+ALTER TABLE jobs ADD COLUMN wait_data TEXT CHECK (wait_data IS NULL OR json_valid(wait_data));
+ALTER TABLE jobs ADD COLUMN error_data TEXT CHECK (error_data IS NULL OR json_valid(error_data));
+ALTER TABLE jobs ADD COLUMN jellyfin_seen INTEGER CHECK (jellyfin_seen IN (0, 1));
+
+INSERT INTO events (job_id, at, code, data)
+  SELECT id, updated_at, 'note', json_object('text', error_message) FROM jobs
+  WHERE error_message IS NOT NULL ORDER BY id;
+ALTER TABLE jobs DROP COLUMN error_message;
+`;
+
 /** Migration n is at index n - 1; `user_version` says how many have run. */
-export const MIGRATIONS: readonly string[] = [FIRST, SECOND];
+export const MIGRATIONS: readonly string[] = [FIRST, SECOND, THIRD];
 
 export function openDatabase(path: string, migrations = MIGRATIONS): Database {
   const db = new Database(path, { strict: true });
