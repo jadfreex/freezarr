@@ -201,6 +201,8 @@ The worker only talks to a host whose key it already knows. **On the library hos
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
+That is where OpenSSH keeps it. If a `HostKey` line of `/etc/ssh/sshd_config` names another ed25519 key, use the `.pub` next to that file.
+
 On the disk host, ask for the key, compare the fingerprint with that one, and only if they are the same, keep it. `-p` is the port of SSH:
 
 ```bash
@@ -239,7 +241,16 @@ freezarr-worker check
 
 `check` prints five lines, all with `ok`: `config`, `disk`, `agent`, `movies` and `tv`. It changes nothing.
 
-`check` shows the free space and does not compare it with `min_free_gib`, so it says `ok` with less free than that. A copy needs the size of what is archived **plus** `min_free_gib` of `[archive]` (20 GiB in the example), and coming back needs the same in the library with `min_free_gib` of `[library_limits]`: without it, the job waits with "There is not enough free space". Lower them for a small disk.
+`check` shows the free space and does not compare it with `min_free_gib`, so it says `ok` with less free than that. `min_free_gib` is what must **stay** free: a copy needs the size of what is archived plus `min_free_gib` of `[archive]`, and coming back needs the size plus `min_free_gib` of `[library_limits]` in the library. Without it, the job waits with "There is not enough free space".
+
+Set them by what `check` shows:
+
+| `check` shows free | Set |
+|---|---|
+| `disk`: 100 GB or more | `min_free_gib = 20` in `[archive]`, as in the example |
+| `disk`: less than 100 GB | `min_free_gib = 1` in `[archive]` |
+| `movies`: 100 GB or more | `min_free_gib = 10` in `[library_limits]`, as in the example |
+| `movies`: less than 100 GB | `min_free_gib = 1` in `[library_limits]` |
 
 ### A certificate of a CA of your own
 
