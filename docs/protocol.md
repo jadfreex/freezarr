@@ -58,6 +58,7 @@ A result is `{ "status": "ok", "output": { "kind": …} }` or `{ "status": "fail
 
 Over the standard input and output of one `ssh`, one connection per task. Each message is a JSON line, `{"body_len": n, "message": {"op": …}}`, followed by exactly `n` bytes. One request, one answer. A line is at most 1 MiB and a body 8 MiB. The logs of the agent go to the standard error, never to the output.
 
+- A request that fails is answered with `{"op": "failed", "code": …, "message": …}`, with a `code` of the table above.
 - Nothing is answered before a correct `hello`. Another `protocol`, a message that is not understood or a limit exceeded answer `failed` and end the session with an error. After the `failed` of an operation, the session goes on.
 - An answer that does not fit in the 1 MiB line is `failed` with `unsupported`. That is what limits `list` to a few thousand files per folder.
 
@@ -69,7 +70,7 @@ Over the standard input and output of one `ssh`, one connection per task. Each m
 | `read` | `path, offset, len` | the bytes |
 | `hash` | `path` | `sha256`, read from the disk |
 | `write` | `path, offset` + bytes | `written`. Only temporaries of freezarr, with a single link. `offset` may not pass the current size; what was after it is cut; with 0 the temporary is created or started again |
-| `commit` | `tmp, path, size, sha256, mtime_ns` | Syncs, reads back from the disk, compares, sets permissions and date, renames without overwriting. If `path` exists with the same content, it takes the date and the temporary goes; if it differs, or the date cannot be set, `conflict` and both stay |
+| `commit` | `tmp, path, size, sha256, mtime_ns` | `tmp` has to be a temporary of freezarr with a single link, as in `write`. Syncs, reads back from the disk, compares, sets permissions and date, renames without overwriting. If `path` exists with the same content, it takes the date and the temporary goes; if it differs, or the date cannot be set, `conflict` and both stay |
 | `mkdir` | `dir` | creates what is missing |
 | `remove` | `path, size, mtime_ns, ino` | `removed` or `missing`, or `changed` |
 | `rmdir_empty` | `dir` | `removed` or `not_empty`. Never recursive. A missing folder is `removed` |

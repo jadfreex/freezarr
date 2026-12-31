@@ -276,7 +276,7 @@ export class World {
   async keepWebLog() {
     appendFileSync(
       this.log("web"),
-      await this.compose("logs", "--no-color", "--no-log-prefix", "web"),
+      await this.compose("logs", "--no-color", "--no-log-prefix", "freezarr"),
     );
   }
 
@@ -296,7 +296,7 @@ export class World {
     writeFileSync(
       join(this.dir, "compose.e2e.yml"),
       `services:
-  web:
+  freezarr:
     labels: ["${LABEL}"]
 volumes:
   data:
@@ -883,7 +883,7 @@ https://localhost:${this.ports.caddy} {
     await this.startWeb();
 
     // Packaged, it reaches the web by the network they share, as in an installation.
-    await this.startCaddy(this.packaged ? "web:8080" : null);
+    await this.startCaddy(this.packaged ? "freezarr:8080" : null);
     if (this.packaged) {
       await this.webAnswers();
       await this.startSshd();

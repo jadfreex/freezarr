@@ -600,7 +600,7 @@ async function atRest() {
   const LIMIT = 128;
   await world.kill("worker");
   await sleep(60_000);
-  const container = (await world.compose("ps", "--quiet", "web")).trim();
+  const container = (await world.compose("ps", "--quiet", "freezarr")).trim();
   const health = await world.run([
     "docker",
     "inspect",

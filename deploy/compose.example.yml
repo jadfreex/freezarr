@@ -20,7 +20,8 @@
 name: freezarr
 
 services:
-  web:
+  # Its name is what the reverse proxy uses, and the only one it has on the shared network.
+  freezarr:
     image: freezarr-web:0.1.0
     # The image is loaded by hand: there is no registry to ask.
     pull_policy: never
@@ -50,10 +51,7 @@ services:
     volumes:
       - data:/data
       - ${PASSWORD_HASH_PATH:-./password_hash}:/run/secrets/password_hash:ro,z
-    networks:
-      apps:
-        # The name the reverse proxy uses.
-        aliases: [freezarr]
+    networks: [apps]
 
 volumes:
   data:

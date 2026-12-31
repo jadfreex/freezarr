@@ -26,7 +26,7 @@ Library host:
 - Docker with Compose, and an OpenSSH server (7.2 or later).
 - A reverse proxy with HTTPS in front of the web. Freezarr is meant for a local network or a VPN, not for the open internet.
 - Sonarr (v4), Radarr, or both. Jellyfin and qBittorrent (5.2 or later) are optional. freezarr is tested with Sonarr 4.0.20, Radarr 7.0.3, Jellyfin 12.4 and qBittorrent 5.3.2.
-- The media folder has `movies` and `tv` inside it, and every app sees it at the same path, such as `/data/media`.
+- The media folder has `movies` and `tv` inside it. Sonarr and Radarr see it at the same path, such as `/data/media`; Jellyfin may see it at another one (`JELLYFIN_PREFIX`).
 
 Disk host:
 
@@ -89,6 +89,8 @@ printf '%s %s\n' 'restrict,command="/usr/local/bin/freezarr-worker agent --root 
 sudo chown freezarr:media /home/freezarr/.ssh/authorized_keys
 sudo chmod 600 /home/freezarr/.ssh/authorized_keys
 ```
+
+Optionally, so that the agent gives way to the apps, put `nice` and `ionice` before the command, inside the same quotes: `command="nice -n 19 ionice -c 3 /usr/local/bin/freezarr-worker agent --root /srv/media"`. Whether `ionice` makes a difference depends on the I/O scheduler of the disk.
 
 `--root` is the media folder as this machine sees it. Whatever a client asks for, the key only starts the agent: no shell, no other command and no forwarding. You can add `from="<address of the disk host>",` at the start of the line to accept the key from there only.
 
@@ -168,7 +170,7 @@ Without qBittorrent, freezarr waits to archive a file that has more than one har
 ```bash
 docker compose up -d
 docker compose ps        # STATUS becomes "healthy"
-docker compose logs web
+docker compose logs freezarr
 ```
 
 ### The reverse proxy
@@ -187,7 +189,15 @@ freezarr.example.com {
 
 ### The disk
 
-Mount it at a fixed path, for example with `/etc/fstab`, and make the folder writable by the user of the worker:
+Mount it at a fixed path, for example with `/etc/fstab`, and **check that it is mounted before going on**:
+
+```bash
+findmnt /mnt/archive          # one line, with the archive disk as SOURCE
+```
+
+If it prints nothing, no disk is mounted there (if the archive is a folder inside the disk, `findmnt --target` with that folder shows the disk it is on: it has to be the archive disk). Nothing else tells: `init-disk` would mark the empty folder of the system disk, the copies would go there, the originals would be deleted, and mounting the disk later would hide them.
+
+Then make the folder writable by the user of the worker:
 
 ```bash
 sudo chown "$USER": /mnt/archive
@@ -207,7 +217,12 @@ On the disk host, ask for the key, compare the fingerprint with that one, and on
 
 ```bash
 ssh-keyscan -t ed25519 -p 22 library-host > library-host.key
-ssh-keygen -lf library-host.key          # the same fingerprint as on the library host
+ssh-keygen -lf library-host.key
+```
+
+**Stop and compare** the fingerprint with the one of the library host. Only if it is the same:
+
+```bash
 cat library-host.key >> ~/.ssh/known_hosts
 rm library-host.key
 ```

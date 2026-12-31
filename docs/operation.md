@@ -41,7 +41,7 @@ A waiting job stays in its state and goes on by itself, checked every minute.
 | The library cannot be reached | Check SSH from the disk host: `freezarr-worker check` |
 | There is not enough free space | Free space on the disk, or in the library when bringing back (`min_free_gib`) |
 | The worker is busy | What `busy` of `worker.toml` watches is running. It goes on by itself |
-| A torrent is still seeding | Stop the torrent or remove it from the client. It is checked every 10 minutes. The message says which file and why. Without qBittorrent configured, the file has to have a single hard link |
+| A torrent is still seeding | Stop the torrent or remove it from the client. It is checked every 10 minutes. The message says which file and why. Without qBittorrent configured, the file has to have a single hard link. It also waits with this while qBittorrent does not answer or refuses the request, and the message under it says so: with a 401, look at host header validation (the name or port of `QBITTORRENT_URL`) and at the API key; with a 403, at the key |
 | A download is in progress | Wait for the queue of Sonarr or Radarr to finish. A release held by a delay profile counts too |
 | An app is not answering | Start the app. The page says which one |
 
@@ -58,9 +58,16 @@ The page shows the reason and, under it, what the worker or the app said. Fix th
 | Hash mismatch | The copy does not match, after a second try. Suspect the disk, its cable or the memory |
 | Unsupported | A symbolic link, a special file or a name that is not UTF-8 in the folder, or a result too big for the web or its proxy (see the body limit in [install.md](install.md)) |
 | Read or write error | Look at the disk and the log of the worker |
-| An app refused the key (401, 403) | Fix the key in `.env` and `docker compose up -d` |
+| Sonarr or Radarr refused the key (401, 403) | Fix the key in `.env` and `docker compose up -d` |
 | An app has no such thing (404), or answered something odd, or a redirect | Check the URL of the app, and its version |
-| qBittorrent refused the request (401) | Host header validation (the name or port of `QBITTORRENT_URL`), or a wrong key |
+| The app could not finish a command, or did not in 5 minutes | Look at the log of the app, then retry |
+| The app still has files that were to be deleted | Find out in the app why it did not delete them (permissions, for one), then retry |
+| The app does not recognize these videos | Coming back: the files are in the library and the copy stays. Look at them in the app, then retry, which rescans |
+| The app has videos that the worker did not find | `--root` in the key of the library host is not the folder that Sonarr and Radarr see as `LIBRARY_PREFIX` |
+| The movie or series is not in the app | Add it again, without searching for downloads, then ask again |
+| Its folder in the library is now another one | Set the folder of the title in the app back to the one of the copy, which the message names |
+
+Some messages have their own way out: see "Messages with their own way out" below.
 
 A title that cannot be archived at all says why in the library: its season is spread over several folders or loose in the folder of the series, or it shares a folder with another title, or it is outside `LIBRARY_PREFIX`.
 
@@ -73,9 +80,34 @@ After deleting has started, look at which file changed:
 - **The original changed** (something replaced or edited it): move it out of the folder and retry.
 - **The copy on the disk is damaged and the original is still there: do not retry, and do not delete the original.** It is the only good one. Sort it out by hand.
 
+## Messages with their own way out
+
+**"The library has other videos of it".** When bringing back, the library has videos that are not those of the copy, mostly because it was downloaded again. Nothing was touched. If you prefer the copy: remove those videos in Sonarr or Radarr and ask to bring it back again. If you prefer what the library has: check that it plays well, compare as in "Files without a manifest" below in case the disk has something else you want to keep, delete the folder of that unit on the disk by hand and press **Read the disk again**. This is final: that version is lost.
+
+**"The library does not have these videos as they were archived".** At the end of bringing back, or when discarding, a video is missing or is not the one of the copy. Nothing of the copy was deleted. Stop the service of the worker, run `restore <unit>`, start it, refresh the title in Sonarr or Radarr and press **Retry**. If `restore` refuses because a file is missing in both places, copy what is missing as in "Copying by hand" and go on the same way. If it refuses because the library has another content under that name, decide which one stays: for the copy, move the one of the library out of the way and repeat; for the one of the library, do as in the message above. If the video is nowhere, see "Bring back what is missing" below.
+
+**"…nor another version of them".** When discarding a copy whose original had not started to be deleted, the library does not have the video and the app knows no other version. The copy may be the only one. If the new version is there, refresh the title in Sonarr or Radarr and press **Retry**. If it is not, copy the video as in "Copying by hand", refresh the title and press **Retry**; or cancel and leave the copy where it is.
+
+**"…the copy may be the only one there is"**, with the button **Bring back what is missing**. The deletion of the original had started and the library does not have every file of the copy. Nothing was deleted. The button cancels this job and makes another one that copies to the library only what is missing, replacing nothing. **Retry** does not copy: it looks again and asks again. When the copy ends, the web asks for the usual confirmation before deleting the one on the disk. The button also shows when it is the worker that stops with "A file changed" while discarding or bringing back.
+
+## Copying by hand
+
+From the disk to the library, with this recipe. freezarr compares dates to the nanosecond, and `scp -p` and the `cp -p` of BusyBox cut them to seconds. Run it on the disk host, with a normal account of the library host that can write in the media folder with the group of the apps (not the key of freezarr, which only starts the agent), and `rsync` 3.1 or later on both machines:
+
+```bash
+rsync -rtpOis -n --ignore-existing --exclude='.freezarr*' --chmod=D2775,F664 \
+  "/mnt/archive/<unit>/" "user@library-host:/srv/media/<unit>/"
+```
+
+With `-n` it only shows what it would copy; run it again without `-n` to copy. `--ignore-existing` replaces nothing. For a season, the folder of the series has to exist. The modes are those of `--dir-mode` and `--file-mode`. If the folder already exists, belongs to another user and has another mode, `rsync` may end with code 23 because it could not change it: check that the files are there.
+
+Without `rsync` on the library host: `scp -p`, and then put the date of each file back there with GNU `touch -d '<date>' <file>`, where `<date>` is what `stat -c %y <file>` prints on the disk host. If the disk and the library are on the same machine, GNU `cp -p` does.
+
 ## Signing in
 
-After 5 failures in a row the web makes you wait, from 1 to 15 minutes. The wait is for everyone, it does not close the sessions that are open, and restarting the web resets it (`docker compose restart web`). Changing the password closes every session.
+After 5 failures in a row the web makes you wait, from 1 to 15 minutes. The wait is for everyone, it does not close the sessions that are open, and restarting the web resets it (`docker compose restart freezarr`). Changing the password closes every session.
+
+To change it, make `password_hash` again as in [install.md](install.md) ("The password"), in the folder of the web, and run `docker compose restart freezarr`.
 
 ## The list of what is archived
 
@@ -85,7 +117,7 @@ A manifest that cannot be read (a newer schema, broken JSON) is shown with its r
 
 ## Getting a file out without freezarr
 
-The copy on the disk is a plain copy, with the same folders and names as the library, under `movies/` and `tv/`. Copy it with any tool; `cp -p` keeps the date. The extra files are `.freezarr-disk.json`, the mark of the disk, and `.freezarr.json`, the manifest of each unit.
+The copy on the disk is a plain copy, with the same folders and names as the library, under `movies/` and `tv/`. Copy it with any tool; on the same machine, GNU `cp -p` keeps the date. To put it back in a library, see "Copying by hand". The extra files are `.freezarr-disk.json`, the mark of the disk, and `.freezarr.json`, the manifest of each unit.
 
 ## The commands
 
@@ -103,21 +135,36 @@ On the disk host, with the service stopped (`systemctl --user stop freezarr-work
 | `delete-archive <unit>` | Deletes the copy. It cannot tell whether the apps recognized the files |
 | `list` | What is archived |
 
+After `clean-source`, `restore` or `delete-archive` by hand, or after removing a folder from the disk by hand, press **Read the disk again** in **Archived**.
+
 A unit is the folder relative to the media folder, such as `"movies/Title (2001)"` or `"tv/Series (2001)/Season 02"`.
 
 ## Cases to know
 
-**A cut between the renaming and the manifest.** If the copy was cut there and the original then changed, the disk has files without a manifest, which cannot be resumed or discarded. Look in the folder of the unit; if it is that half copy, delete it by hand.
+**Files without a manifest.** A cut between the renaming and the manifest, followed by a change of the original, leaves files on the disk without a manifest, which cannot be resumed or discarded. They look the same as an only copy that lost its manifest, so **delete nothing without comparing it with the library first**, from the disk host. This writes nothing:
 
-**A copy whose original deletion had started** cannot be discarded while the library lacks any of its files: finish `clean-source`, or bring back what is missing with `restore` and then run `delete-archive`. If a file is missing and another differs, `restore` refuses: copy the missing one by hand from the disk, keeping the date (`cp -p`).
+```bash
+rsync -rcnis --exclude='.freezarr*' "/mnt/archive/<unit>/" "user@library-host:/srv/media/<unit>/"
+```
 
-**"Bring back what is missing" refuses** because a cut deletion already took from the disk a file that the library lacks too: copy by hand, with `cp -p`, the rest of what is missing from the disk to the library, cancel that job and discard again. If the file that is in neither place is a video, freezarr does not delete the copy: copy by hand what is missing, check that the library has everything left on the disk, and remove the folder of that copy by hand.
+| Result | What to do |
+|---|---|
+| Nothing printed, and it ends with 0 | The library has all of it, the same. The folder of that unit may be deleted from the disk by hand |
+| A line with `+++++++++` | The library does not have that file and **the one of the disk may be the only one. Do not delete it.** Copy it to the library first, as in "Copying by hand", and compare again |
+| Any other line of a file | The library has that name with another content. Look at both, and delete the one of the disk only if you want to keep the one of the library. In doubt, move the folder out of `movies/` and `tv/` instead of deleting it |
+| An error | It says nothing: do not delete |
+
+With the folder gone, archive again.
+
+**A copy whose original deletion had started** cannot be discarded while the library lacks any of its files: finish `clean-source`, or bring back what is missing with `restore` and then run `delete-archive`. If a file is missing and another differs, `restore` refuses: copy the missing one by hand from the disk, as in "Copying by hand".
+
+**"Bring back what is missing" refuses** because a cut deletion already took from the disk a file that the library lacks too: copy the rest of what is missing from the disk to the library, as in "Copying by hand", cancel that job and discard again. If the file that is in neither place is a video, freezarr does not delete the copy: copy by hand what is missing, check that the library has everything left on the disk, and remove the folder of that copy by hand.
 
 **A file of the copy differs from its manifest** in size or date: freezarr does not delete the copy. Find out what happened and sort it out by hand. It also happens after a cut exactly while a subtitle was being replaced, if that subtitle or the video changes again before the retry.
 
 **A subtitle or other file renamed or removed from the library** stays in the copy when archiving again, and comes back when bringing back: one file is left over, none is lost.
 
-**A copy whose video was replaced** is discarded with `delete-archive`, which shows the version that will be lost. It is done by hand when the names do not say which episodes each video of a season has; when the new version is smaller than half the archived one (from the web it can still be discarded); and when the copy had two files of the same episode and only one was removed: the one that is still there was already in the copy and does not count as another version.
+**A copy whose video was replaced** is discarded from the web or with `delete-archive`, which show the version that will be lost. Both refuse when the names do not say which episodes each video of a season has, and when the copy had two files of the same episode and only one was removed (the one that is still there was already in the copy and does not count as another version). `delete-archive` also refuses when the new version is smaller than half the archived one, which the web accepts. When what you are using refuses, do it by hand: check that the version of the library plays well, compare as in "Files without a manifest", delete the folder of that unit on the disk and press **Read the disk again**. This is final.
 
 **Folders.** Empty folders are not kept, nor the dates and permissions of the folders of the library: what comes back gets folders with `--dir-mode`.
 
