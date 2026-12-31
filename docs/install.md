@@ -49,7 +49,7 @@ Copy the binary to **both** machines, at `/usr/local/bin/freezarr-worker`:
 sudo install -m 755 freezarr-worker /usr/local/bin/freezarr-worker
 ```
 
-Copy the `deploy` folder to **both** machines too: the library host needs `compose.example.yml`, and the disk host `worker.example.toml` and `freezarr-worker.service`. The commands of steps 4 and 5 are run from the folder that holds `deploy`.
+Copy the `deploy` folder to **both** machines too: the library host needs `compose.example.yml`, and the disk host `worker.example.toml` and `freezarr-worker.service`. The `cp deploy/…` commands of steps 4 and 5 are run from the folder that holds `deploy`.
 
 Load the image on the library host. No registry is needed:
 
@@ -104,12 +104,12 @@ The files that the agent brings back get mode `664`, and the folders `2775`. `--
 
 ## 4. Library host: the web
 
-The web lives in a folder of your choice that only you can read; here, `~/freezarr`. Copy [`deploy/compose.example.yml`](../deploy/compose.example.yml) into it as `compose.yml`. Every `docker compose` command is run from that folder:
+The web lives in a folder of your choice that only you can read; here, `~/freezarr-web` (not inside a clone of this repository). Copy [`deploy/compose.example.yml`](../deploy/compose.example.yml) into it as `compose.yml`. Every `docker compose` command is run from that folder:
 
 ```bash
-mkdir -m 700 ~/freezarr
-cp deploy/compose.example.yml ~/freezarr/compose.yml
-cd ~/freezarr
+mkdir -m 700 ~/freezarr-web
+cp deploy/compose.example.yml ~/freezarr-web/compose.yml
+cd ~/freezarr-web
 ```
 
 The web publishes no port. It shares a Docker network with the reverse proxy and with the apps: `DOCKER_NETWORK` names it (create one with `docker network create proxy` if you have none, and connect the proxy and the apps to it).
@@ -203,10 +203,10 @@ findmnt /mnt/archive          # one line, with the archive disk as SOURCE
 
 If it prints nothing, no disk is mounted there (if the archive is a folder inside the disk, `findmnt --target` with that folder shows the disk it is on: it has to be the archive disk). Nothing else tells: `init-disk` would mark the empty folder of the system disk, the copies would go there, the originals would be deleted, and mounting the disk later would hide them.
 
-Then make the folder writable by the user of the worker:
+Then make the folder writable by the user that runs the worker, written instead of `USER`:
 
 ```bash
-sudo chown "$(id -un)": /mnt/archive
+sudo chown USER: /mnt/archive
 ```
 
 ### Record the key of the library host
@@ -234,6 +234,8 @@ rm library-host.key
 ```
 
 ### Configuration and token
+
+The `cp deploy/…` commands of this step are run from the folder that holds `deploy` (if this is also the library host, step 4 left you in another one).
 
 ```bash
 mkdir -p ~/.config/freezarr
