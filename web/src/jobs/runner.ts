@@ -376,7 +376,9 @@ export class Runner {
     }));
     const age = this.ctx.clock.now() - (job.verifiedAt ?? 0);
     const rehash = age > VERIFIED_GOOD_MS;
-    return { kind: "recheck_source", job_id: job.id, units, rehash };
+    const release_started = job.releaseStartedAt !== null;
+    const task = { kind: "recheck_source" as const, job_id: job.id, units };
+    return { ...task, rehash, release_started };
   }
 
   private clean(job: Job, files: JobFile[]): NewTask {

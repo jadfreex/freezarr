@@ -571,29 +571,45 @@ impl<'a> Engine<'a> {
     }
 
     /// Whether originals and copies are still as they were copied, before the originals are
-    /// deleted. With `rehash`, the copies are read again. Deletes nothing.
+    /// deleted. With `rehash`, the copies are read again. With `release_started`,
+    /// some of the originals may be gone already. Deletes nothing.
     #[cfg_attr(not(test), expect(dead_code, reason = "for the daemon"))]
-    pub fn recheck_source(&mut self, units: &[SourceUnit], rehash: bool) -> Result<(), Failure> {
+    pub fn recheck_source(
+        &mut self,
+        units: &[SourceUnit],
+        rehash: bool,
+        release_started: bool,
+    ) -> Result<(), Failure> {
         for unit in units {
-            let result = self.recheck_unit(unit, rehash);
+            let result = self.recheck_unit(unit, rehash, release_started);
             self.blame_disk(result)?;
         }
         Ok(())
     }
 
-    fn recheck_unit(&mut self, source: &SourceUnit, rehash: bool) -> Result<(), Failure> {
+    fn recheck_unit(
+        &mut self,
+        source: &SourceUnit,
+        rehash: bool,
+        release_started: bool,
+    ) -> Result<(), Failure> {
         let unit = &source.unit;
         require_unit(unit)?;
         self.disk.check()?;
         let manifest = recorded(self.disk, unit)?;
         let listing = library_files(self.library, unit)?;
-        // A file that arrived since counts too: it has to be copied before anything is deleted.
         for now in &listing {
-            if !source.files.iter().any(|f| same_file(f, now)) {
+            let listed = source.files.iter().find(|f| f.path == now.path);
+            // A file that arrived since counts too: it has to be copied before anything is
+            // deleted. Once the deletion started, one that is not on the list stays.
+            if listed.is_none() && release_started {
+                continue;
+            }
+            if !listed.is_some_and(|f| same_file(f, now)) {
                 return Err(changed("it is not as it was copied").at(now.path.as_str()));
             }
         }
-        if listing.len() != source.files.len() {
+        if !release_started && listing.len() != source.files.len() {
             return Err(changed(format!(
                 "files are gone from {} since it was copied",
                 unit.as_str()

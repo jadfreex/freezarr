@@ -8,6 +8,7 @@ import type { AppName } from "../src/codes";
 import type { FileInfo } from "../src/generated/FileInfo";
 import type { Manifest } from "../src/generated/Manifest";
 import type { Output } from "../src/generated/Output";
+import type { SourceUnit } from "../src/generated/SourceUnit";
 import type { Task } from "../src/generated/Task";
 import type { TaskResult } from "../src/generated/TaskResult";
 
@@ -431,6 +432,10 @@ export class World {
   }
 }
 
+/** What tells whether a file is still the one that was listed. */
+const identity = (f: FileInfo) =>
+  JSON.stringify([f.path, f.size, f.mtime_ns, f.ino]);
+
 class Refused extends Error {
   constructor(
     readonly code: "changed" | "conflict" | "unsupported",
@@ -528,11 +533,48 @@ export class FakeWorker {
 
   private same(unit: string, files: FileInfo[]): void {
     const now = this.list(unit);
-    const key = (f: FileInfo) =>
-      JSON.stringify([f.path, f.size, f.mtime_ns, f.ino]);
-    const known = new Set(files.map(key));
-    if (now.length !== files.length || !now.every((f) => known.has(key(f)))) {
+    const known = new Set(files.map(identity));
+    if (
+      now.length !== files.length ||
+      !now.every((f) => known.has(identity(f)))
+    ) {
       throw new Refused("changed", `${unit} changed`);
+    }
+  }
+
+  /**
+   * As the worker: once the deletion started, what is gone or is not on the list is no change.
+   * The copy of every file of the list is looked at, also of those that are gone.
+   */
+  private recheck(
+    { unit, files }: SourceUnit,
+    rehash: boolean,
+    started: boolean,
+  ): void {
+    if (started) {
+      const listed = new Map(files.map((f) => [f.path, identity(f)]));
+      for (const now of this.list(unit)) {
+        const known = listed.get(now.path);
+        if (known !== undefined && known !== identity(now)) {
+          throw new Refused("changed", `${unit}/${now.path} changed`);
+        }
+      }
+    } else {
+      this.same(unit, files);
+    }
+    const copy = this.copy(unit);
+    for (const { path } of files) {
+      const content = copy.files.get(path);
+      const record = copy.manifest.files.find((r) => r.path === path);
+      if (
+        content === undefined ||
+        (rehash && sha(content) !== record?.sha256)
+      ) {
+        throw new Refused(
+          "changed",
+          `${unit}/${path}: the copy is not as it was`,
+        );
+      }
     }
   }
 
@@ -580,9 +622,8 @@ export class FakeWorker {
         return { kind: task.kind, units };
       }
       case "recheck_source":
-        for (const { unit, files } of task.units) {
-          this.same(unit, files);
-          this.copy(unit);
+        for (const unit of task.units) {
+          this.recheck(unit, task.rehash, task.release_started);
         }
         return { kind: task.kind };
       case "clean_source": {

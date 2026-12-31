@@ -93,6 +93,7 @@ fn every_invalid_fixture_is_rejected_for_its_reason() {
         // The file name starts with the reason, so a typo elsewhere cannot pass for it.
         let reason = match file.split('-').next().unwrap() {
             "field" => "unknown field",
+            "missing" => "missing field",
             "variant" => "unknown variant",
             "path" => "invalid path",
             "protocol" => "protocol 2, expected 1",

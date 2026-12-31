@@ -61,6 +61,8 @@ pub enum Task {
         job_id: u64,
         units: Vec<SourceUnit>,
         rehash: bool,
+        /// To go on with a deletion of the originals that started: some may be gone already.
+        release_started: bool,
     },
     CleanSource {
         id: u64,
@@ -138,7 +140,7 @@ pub struct CleanUnit {
 pub struct DeleteUnit {
     pub unit: UnitPath,
     pub tracked: Vec<RelPath>,
-    /// What `restore_copy` returned, or `inspect` when discarding a copy.
+    /// What the last `inspect` returned, also after a restore.
     pub files: Vec<FileInfo>,
     /// Videos of the copy the user accepts to lose, because the library has another version.
     pub replaced: Vec<RelPath>,

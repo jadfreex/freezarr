@@ -19,6 +19,7 @@
         ]
       }
     ],
-    "rehash": false
+    "rehash": false,
+    "release_started": true
   }
 }
