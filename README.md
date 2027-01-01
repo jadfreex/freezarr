@@ -2,7 +2,7 @@
 
 Archive movies and seasons from an *arr stack (Sonarr, Radarr, Jellyfin) to an external disk, and bring them back.
 
-**Status: version 0.1.0.** There are no published images or binaries yet: build them from this repository.
+**Status: version 0.1.1.** The worker is a static binary in the [releases](https://github.com/jadfreex/freezarr/releases), and the web is the image [`ghcr.io/jadfreex/freezarr-web:0.1.1`](https://github.com/jadfreex/freezarr/pkgs/container/freezarr-web). Only linux/amd64 (x86-64) is built.
 
 **An archive is not a backup.** Once the original is deleted, the copy on the archive disk is the only one.
 

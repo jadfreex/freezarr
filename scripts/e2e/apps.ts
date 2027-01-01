@@ -23,7 +23,7 @@ import {
 import { join } from "node:path";
 
 export const ROOT = join(import.meta.dir, "../..");
-const WEB_IMAGE = "freezarr-web:0.1.0";
+const WEB_IMAGE = "ghcr.io/jadfreex/freezarr-web:0.1.1";
 export const LABEL = "freezarr-e2e";
 
 const IMAGES = {

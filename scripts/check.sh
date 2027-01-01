@@ -12,6 +12,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 bun "$root/scripts/notices.ts"
 git -C "$root" --no-pager diff --stat --exit-code -- THIRD_PARTY_NOTICES
 
+# The copy that goes into the image: the context of Docker is web/.
+cmp "$root/LICENSE" "$root/web/LICENSE"
+
 cd "$root/web"
 bun install --frozen-lockfile
 bun fmt --check

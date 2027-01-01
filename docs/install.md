@@ -34,27 +34,45 @@ Disk host:
 
 ## 1. Get the two pieces
 
-From a clone of this repository, on a machine with Docker:
+The binary comes from a [release](https://github.com/jadfreex/freezarr/releases), and the image of the web from `ghcr.io`: Docker downloads it the first time step 4 uses it. Only linux/amd64 is built. To build both yourself instead, see [Building from source](#building-from-source).
+
+In an empty folder, download the binary and its SHA-256, and check them:
 
 ```bash
-scripts/cargo.sh build --release                 # worker/target/release/freezarr-worker
-docker build -t freezarr-web:0.1.0 web           # the image of the web
+curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freezarr-worker-x86_64-linux
+curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freezarr-worker-x86_64-linux.sha256
+sha256sum -c freezarr-worker-x86_64-linux.sha256   # freezarr-worker-x86_64-linux: OK
+mv freezarr-worker-x86_64-linux freezarr-worker
 ```
 
-The binary is static: the same file runs on both machines. `freezarr-worker --version` shows its version and protocol.
+Do not go on if it does not say `OK`. Then take the `deploy` folder from the source of **the same version**, in the same folder:
 
-Copy the binary to **both** machines, at `/usr/local/bin/freezarr-worker`:
+```bash
+curl -fsSL https://github.com/jadfreex/freezarr/archive/refs/tags/v0.1.1.tar.gz | tar -xz --strip-components=1 freezarr-0.1.1/deploy
+```
+
+The binary is static: the same file runs on both machines. Copy it to **both**, at `/usr/local/bin/freezarr-worker`:
 
 ```bash
 sudo install -m 755 freezarr-worker /usr/local/bin/freezarr-worker
+freezarr-worker --version                          # its version and protocol
 ```
 
 Copy the `deploy` folder to **both** machines too: the library host needs `compose.example.yml`, and the disk host `worker.example.toml` and `freezarr-worker.service`. The `cp deploy/…` commands of steps 4 and 5 are run from the folder that holds `deploy`.
 
-Load the image on the library host. No registry is needed:
+### Building from source
+
+From a clone of this repository, on a machine with Docker:
 
 ```bash
-docker save freezarr-web:0.1.0 | ssh library-host docker load
+scripts/cargo.sh build --release                   # worker/target/release/freezarr-worker
+docker build -t ghcr.io/jadfreex/freezarr-web:0.1.1 web
+```
+
+Install that binary on both machines as above, take `deploy` from the same clone, and load the image on the library host. No registry is needed, and Compose uses the image that is there:
+
+```bash
+docker save ghcr.io/jadfreex/freezarr-web:0.1.1 | ssh library-host docker load
 ```
 
 ## 2. Disk host: a key for the agent
@@ -120,14 +138,14 @@ Choose the password you will sign in to the web with. Only its hash is kept. In 
 
 ```bash
 read -rs -p 'Password: ' PASSWORD; echo
-printf '%s' "$PASSWORD" | docker run --rm -i --network none freezarr-web:0.1.0 bun src/hash-password.ts > password_hash
+printf '%s' "$PASSWORD" | docker run --rm -i --network none ghcr.io/jadfreex/freezarr-web:0.1.1 bun src/hash-password.ts > password_hash
 unset PASSWORD
 ```
 
 Without a terminal, or in another shell, write the password to a file and give it as the input instead; then delete the file. One line break at the end of the file, such as the one an editor or `echo` adds, is not part of the password, so there is nothing to strip. Anything else in the file is part of it, spaces and further lines included:
 
 ```bash
-docker run --rm -i --network none freezarr-web:0.1.0 bun src/hash-password.ts < password.txt > password_hash
+docker run --rm -i --network none ghcr.io/jadfreex/freezarr-web:0.1.1 bun src/hash-password.ts < password.txt > password_hash
 rm password.txt
 ```
 
@@ -321,4 +339,9 @@ Open the web, sign in and archive a title you do not mind. Nothing is deleted un
 
 ## Updating
 
-Build the new binary and image, install the binary on **both** machines, load the image and change its tag in `compose.yml`, then `docker compose up -d` and `systemctl --user restart freezarr-worker`. If the web and the worker speak different protocols, the header of the web says which one to update.
+Update both parts to the same version. If the web and the worker speak different protocols, the header of the web says which one to update.
+
+- **From a release:** download the new binary and check it as in step 1, install it on **both** machines, change the tag of the image in `compose.yml`, then `docker compose up -d`, which downloads it.
+- **From source:** build the new binary and image, install the binary on **both** machines, load the image with `docker save | docker load` and change its tag in `compose.yml`, then `docker compose up -d`.
+
+In both cases, then `systemctl --user restart freezarr-worker` on the disk host.

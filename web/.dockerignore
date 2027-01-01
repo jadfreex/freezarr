@@ -1,5 +1,7 @@
-# Only what the web runs from goes into the image.
+# Only what the web runs from, and the notices it has to carry, go into the image.
 *
 !src
 !public
+!LICENSE
+!THIRD_PARTY_NOTICES.md
 **/*.test.ts

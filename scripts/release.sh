@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds what a release of <tag> carries. It publishes nothing: .github/workflows/release.yml does.
 #   scripts/release.sh v1.2.3 <empty folder for the files>
-# It leaves the files there and the image freezarr-web:1.2.3 in Docker.
+# It leaves the files there and the image ghcr.io/jadfreex/freezarr-web:1.2.3 in Docker.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 tag=${1:?usage: release.sh <tag> <folder>}
@@ -29,4 +29,4 @@ docker run --rm "$dev" sh -c 'cat "$(rustc --print sysroot)/share/doc/rust/COPYR
   > "$out/COPYRIGHT-library.html"
 (cd "$out" && sha256sum "$binary" > "$binary.sha256")
 
-docker build -t "freezarr-web:$version" "$root/web"
+docker build -t "ghcr.io/jadfreex/freezarr-web:$version" "$root/web"
