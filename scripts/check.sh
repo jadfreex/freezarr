@@ -8,6 +8,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # The export tests would leave web/src/generated unformatted; gen-types.sh runs them below.
 "$root/scripts/cargo.sh" test -- --skip export_bindings
 
+# The notices of what the binary links: they change with the dependencies.
+bun "$root/scripts/notices.ts"
+git -C "$root" --no-pager diff --stat --exit-code -- THIRD_PARTY_NOTICES
+
 cd "$root/web"
 bun install --frozen-lockfile
 bun fmt --check
