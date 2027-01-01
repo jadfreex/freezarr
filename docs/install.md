@@ -43,6 +43,7 @@ curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freeza
 curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freezarr-worker-x86_64-linux.sha256
 LC_ALL=C sha256sum -c freezarr-worker-x86_64-linux.sha256   # freezarr-worker-x86_64-linux: OK
 mv freezarr-worker-x86_64-linux freezarr-worker
+chmod +x freezarr-worker
 ```
 
 Do not go on if it does not say `OK`. Then take the `deploy` folder from the source of **the same version**, in the same folder:
