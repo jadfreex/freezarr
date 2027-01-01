@@ -313,6 +313,8 @@ polkit.addRule(function (action, subject) {
 });
 ```
 
+Tried on Fedora with systemd 262: without the rule the lock was refused, as it needed authentication; with the rule it was granted.
+
 ## 6. Try it
 
 Open the web, sign in and archive a title you do not mind. Nothing is deleted until you confirm it on its page. [operation.md](operation.md) says what each state means and what to do when something fails.
