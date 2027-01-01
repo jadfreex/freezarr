@@ -593,6 +593,45 @@ test(
 );
 
 test(
+  "a video changed by hand while the confirmation waits keeps the copy",
+  async () => {
+    const at = await real();
+    const { home, dir, library, disk } = at;
+    const movie = home.world.addMovie();
+    const id = await home.archiveMovie(movie.id);
+    at.start();
+    await at.reaches(id, confirmable);
+    await home.confirm(id);
+    await at.reaches(id, (job) => job.state === "done");
+
+    const back = await home.ofUnits("restore", MOVIE);
+    await at.reaches(back, confirmable);
+    // Written over, as `cp -p` does: the size, the date and the inode are those of before.
+    const video = join(library, VIDEO);
+    const aside = join(dir, "aside");
+    Bun.spawnSync(["cp", "-p", video, aside]);
+    const before = statSync(video, { bigint: true });
+    const other = readFileSync(video, "latin1").toUpperCase();
+    writeFileSync(video, other, "latin1");
+    Bun.spawnSync(["touch", "-r", aside, video]);
+    const after = statSync(video, { bigint: true });
+    expect([after.ino, after.size, after.mtimeNs]).toEqual([
+      before.ino,
+      before.size,
+      before.mtimeNs,
+    ]);
+    await home.confirm(back);
+
+    const copy = join(disk, VIDEO);
+    await at.reaches(back, (job) => ["failed", "done"].includes(job.state));
+    expect(existsSync(copy)).toBe(true);
+    expect(home.job(back).state).toBe("failed");
+    expect(readFileSync(video, "latin1")).toBe(other);
+  },
+  TEST_MS,
+);
+
+test(
   "busy between two files: the page says the pause, and the job goes on",
   async () => {
     // The worker asks this while it works: busy while the flag is there.

@@ -159,6 +159,27 @@ test("a database of migration 1 reaches the current one with its data", () => {
   expect(db.query("SELECT * FROM events").all()).toEqual([]);
 });
 
+test("migration 4 counts every task there was as asked before the last stop", () => {
+  const old = openDatabase(
+    join(dir, "freezarr.sqlite"),
+    MIGRATIONS.slice(0, 3),
+  );
+  fill(old);
+  const taken = columnsOf(old);
+  const before = dump(old, taken);
+  const { id } = old.query("SELECT max(id) AS id FROM tasks").get() as {
+    id: number;
+  };
+  old.close();
+
+  const db = database();
+  expect(version(db)).toBe(MIGRATIONS.length);
+  expect(dump(db, taken)).toEqual(before);
+  expect(db.query("SELECT last_task FROM jobs").all()).toEqual([
+    { last_task: id },
+  ]);
+});
+
 test("migration 3 keeps the data of a database of migration 2", () => {
   const old = openDatabase(
     join(dir, "freezarr.sqlite"),

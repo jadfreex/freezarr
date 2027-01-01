@@ -113,14 +113,14 @@ describe("a copy that was verified long ago is read again", () => {
   });
 
   test.each([
-    ["at once", 0, false],
-    ["a day later", DAY, true],
-  ])("and before a copy is deleted, %s", async (_when, later, rehash) => {
+    ["at once", 0],
+    ["a day later", DAY],
+  ])("and always before a copy is deleted, %s", async (_when, later) => {
     const { id } = await broughtBack();
     await home.until(id, "awaiting_confirmation");
     home.world.now += later;
     await home.finish(id);
-    expect(given("delete_archive")).toMatchObject([{ rehash }]);
+    expect(given("delete_archive")).toMatchObject([{ rehash: true }]);
   });
 });
 
@@ -156,7 +156,7 @@ describe("the day is counted when a task is handed out, not when it is made", ()
     test.each([
       ["recheck_source", "within the day", 23 * HOUR, false],
       ["recheck_source", "two days later", 48 * HOUR, true],
-      ["delete_archive", "within the day", 23 * HOUR, false],
+      ["delete_archive", "within the day", 23 * HOUR, true],
       ["delete_archive", "two days later", 48 * HOUR, true],
     ] as const)("%s, %s", async (kind, _later, later, rehash) => {
       const { id, task } = await made(kind, handed);
@@ -490,6 +490,56 @@ describe("what is done by hand while a job is stopped loses nothing", () => {
     removeCopy();
     home.worker.on = true;
     await goOn();
+  });
+
+  // The clock of the host set back, as by a correction of NTP: what was asked before the job
+  // stopped has a later date than what comes after it.
+  describe("with the clock set back an hour", () => {
+    const HOUR = 3_600_000;
+
+    test("a wait for an app, with the deletion started", async () => {
+      let back = HOUR;
+      home.world.fault = (_app, request) => {
+        if (!request.includes(" DELETE ")) return undefined;
+        home.world.now -= back;
+        back = 0;
+        return 503;
+      };
+      const id = await confirmed();
+      await home.until(id, (job) => job.waitReason === "app_unreachable");
+      removeCopy();
+      home.world.fault = () => undefined;
+      await goOn();
+    });
+
+    test("a retry right after the copy was removed", async () => {
+      home.world.deletes = false;
+      const id = await confirmed();
+      await home.until(id, "failed");
+      removeCopy();
+      home.world.deletes = true;
+      home.world.now -= HOUR;
+      await home.ask(`/jobs/${id}/retry`);
+      await goOn();
+    });
+
+    test("a restart of the web before the deletion started", async () => {
+      const id = await confirmed();
+      await home.until(id, "releasing");
+      expect(home.job(id).releaseStartedAt).toBeNull();
+      home.world.now -= HOUR;
+      home.restart();
+      removeCopy();
+      await goOn();
+    });
+
+    test("after the web started, one check is enough", async () => {
+      const { id } = await asked();
+      home.world.now -= HOUR;
+      await confirm(id, confirmation(id).selectionHash);
+      await home.until(id, "done");
+      expect(given("recheck_source")).toHaveLength(1);
+    });
   });
 
   test("a video copied back by hand is read before the copy goes", async () => {

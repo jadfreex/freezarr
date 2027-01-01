@@ -376,9 +376,9 @@ function otherProtocol(ctx: Context, theirs: number): void {
 
 /**
  * The next task, marked as taken: the same one until it has a result. The day after which a copy is
- * read again is counted now, not when the task was made, as the worker may have been off since then. A recheck or a
- * deletion of a copy that got old reads it again too. A `clean_source` has no way to ask for
- * that: it is closed, and the cycle has the copy read before making another.
+ * read again is counted now, not when the task was made, as the worker may have been off since then. A recheck of a copy
+ * that got old reads it again too. A `clean_source` has no way to ask for that: it is closed, and
+ * the cycle has the copy read before making another.
  */
 function handOut({ db, clock }: Context): PollResponse["task"] {
   return db.transaction(() => {
@@ -391,11 +391,7 @@ function handOut({ db, clock }: Context): PollResponse["task"] {
         finishTask(db, row.id, null, clock.now());
         return null;
       }
-      // Removing the temporaries of a cancelled archive deletes no copy.
-      if (
-        payload.kind === "recheck_source" ||
-        (payload.kind === "delete_archive" && job.state === "deleting_archive")
-      ) {
+      if (payload.kind === "recheck_source") {
         payload = { ...payload, rehash: true };
       }
     }
