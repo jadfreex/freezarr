@@ -184,8 +184,15 @@ INSERT INTO events (job_id, at, code, data)
 ALTER TABLE jobs DROP COLUMN error_message;
 `;
 
+// The last task there was when a job last stopped or changed step. What was asked before is
+// told from what was asked after by this, and not by the clock, which can be set back.
+const FOURTH = `
+ALTER TABLE jobs ADD COLUMN last_task INTEGER NOT NULL DEFAULT 0;
+UPDATE jobs SET last_task = (SELECT coalesce(max(id), 0) FROM tasks);
+`;
+
 /** Migration n is at index n - 1; `user_version` says how many have run. */
-export const MIGRATIONS: readonly string[] = [FIRST, SECOND, THIRD];
+export const MIGRATIONS: readonly string[] = [FIRST, SECOND, THIRD, FOURTH];
 
 export function openDatabase(path: string, migrations = MIGRATIONS): Database {
   const db = new Database(path, { strict: true });

@@ -1,2 +1,3 @@
 FROM alpine:3.25
-RUN apk add --no-cache openssh
+# `shadow`: the `useradd` of docs/install.md, for `run.sh --apps`.
+RUN apk add --no-cache openssh shadow

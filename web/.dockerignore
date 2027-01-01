@@ -1,0 +1,5 @@
+# Only what the web runs from goes into the image.
+*
+!src
+!public
+**/*.test.ts

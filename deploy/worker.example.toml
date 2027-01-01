@@ -3,8 +3,8 @@
 
 [library]
 # Starts the agent on the library host. -F /dev/null keeps the personal SSH configuration from
-# offering another key.
-command = ["ssh", "-F", "/dev/null", "-i", "/home/user/.ssh/id_freezarr", "-o", "IdentitiesOnly=yes",
+# offering another key. -T asks for no terminal: the agent does not use one.
+command = ["ssh", "-T", "-F", "/dev/null", "-i", "/home/user/.ssh/id_freezarr", "-o", "IdentitiesOnly=yes",
   "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "user@library-host"]
 bandwidth_mib_s = 0          # 0 = no limit; applies to reading and to writing

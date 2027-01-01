@@ -23,6 +23,7 @@ import {
   type Job,
   type JobFile,
   type JobUnit,
+  LAST_TASK,
   type Media,
   move,
   setFiles,
@@ -32,7 +33,11 @@ import {
 import { libraryPath, movieUnit, seasonUnit, type Video } from "./units";
 
 /** A recheck older than this is done again before anything is deleted. */
-export const RECHECK_GOOD_MS = 10 * 60_000;
+const RECHECK_GOOD_MS = 10 * 60_000;
+
+/** Whether a check that ended then is still good. Not if the clock was set back since. */
+export const recent = (ended: number, now: number): boolean =>
+  ended <= now && now - ended <= RECHECK_GOOD_MS;
 
 /** An app that a job needs may have been taken out of the configuration. */
 export function need<T>(client: T | null, app: AppName): T {
@@ -386,7 +391,7 @@ export async function release(ctx: Context, job: Job): Promise<void> {
   if (use.reason !== null) return block(ctx, at, use.reason, use.why);
 
   if (at.releaseStartedAt === null) {
-    if (clock.now() - recheckedAt(db, at.id) > RECHECK_GOOD_MS) {
+    if (!recent(recheckedAt(db, at.id), clock.now())) {
       move(db, at, "stale", clock.now());
       return;
     }
@@ -411,7 +416,8 @@ export async function release(ctx: Context, job: Job): Promise<void> {
         ).run(season, JSON.stringify(monitoring), job.id, unit);
       }
       db.query(
-        "UPDATE jobs SET release_started_at = ?, updated_at = ? WHERE id = ?",
+        `UPDATE jobs SET release_started_at = ?, updated_at = ?, last_task = ${LAST_TASK}
+         WHERE id = ?`,
       ).run(clock.now(), clock.now(), job.id);
     })();
   }

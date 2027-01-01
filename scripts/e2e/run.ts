@@ -2,6 +2,8 @@
 // of the pages. Each case leaves the library as it found it, but for what it says.
 
 import {
+  appendFileSync,
+  copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -25,7 +27,17 @@ import {
 } from "./apps";
 import { formsOf, said, Web } from "./web";
 
-const world = new World();
+const argv = process.argv.slice(2);
+/** With what is installed instead of the code. */
+const packaged = argv.includes("--packaged");
+/** The apps for an installation by hand, and no case. */
+const appsOnly = argv.includes("--apps");
+if (appsOnly && argv.length > 1) {
+  console.error("e2e: --apps takes neither --packaged nor cases");
+  process.exit(2);
+}
+// What gets installed is what was packaged.
+const world = new World(packaged || appsOnly);
 const web = new Web(world);
 
 const SEASON_2 = `tv/${SERIES}/Season 02`;
@@ -347,7 +359,30 @@ const proxy: Case = async () => {
   same((await ask("/logout", { _csrf: await csrf() })).status, 303, "sign-out");
   const after = await ask("/");
   same([after.status, after.location], [303, "/login"], "after signing out");
+  if (world.packaged) await untrustedCertificate();
 };
+
+/** Without the CA of the web the worker says why and is not seen; with it, it is. */
+async function untrustedCertificate() {
+  const seenNow = async () =>
+    /Worker seen \d+ seconds? ago/.test((await web.get("/jobs")).page);
+  await world.kill("worker");
+  await until("the last sight of the worker to age", async () => !(await seenNow()), 90);
+  const before = readFileSync(world.log("worker"), "utf8").length;
+  await world.startWorker(0, [], false);
+  try {
+    await until("the worker to refuse the certificate", async () =>
+      readFileSync(world.log("worker"), "utf8")
+        .slice(before)
+        .includes("certificate is not trusted"),
+    );
+    await sleep(3000);
+    check(!(await seenNow()), "the web saw a worker that does not trust it");
+  } finally {
+    await world.startWorker();
+  }
+  await until("the header to show the worker", seenNow, 60);
+}
 
 const browser: Case = async () => {
   await world.browser("plain", { title: SINTEL });
@@ -366,6 +401,36 @@ const browser: Case = async () => {
     );
   } finally {
     rmSync(extra, { force: true });
+    await world.startWorker();
+  }
+};
+
+/** `--packaged` only: the SSH connection goes in the middle of a copy. */
+const sshCut: Case = async () => {
+  // Copied first, being first by name, and big enough to have time to cut.
+  const big = join(world.media(), SINTEL_UNIT, "0-big.mkv");
+  copyFileSync(join(world.media(), world.movie(SINTEL)), big);
+  appendFileSync(big, Buffer.alloc(200 << 20, "freezarr"));
+  try {
+    await world.startWorker(10);
+    await sleep(2000);
+    const id = await web.archive(SINTEL);
+    await until("the copy to be under way", async () =>
+      (await web.job(id)).page.includes('class="speed"'),
+    );
+    await world.docker("stop", "sshd");
+    try {
+      await web.reaches(id, "copying", 180, (why) =>
+        why.includes("The library cannot be reached"),
+      );
+    } finally {
+      await world.docker("start", "sshd");
+    }
+    await web.reaches(id, "awaiting_confirmation");
+    await web.cancel(id);
+    await discard(SINTEL_UNIT);
+  } finally {
+    rmSync(big, { force: true });
     await world.startWorker();
   }
 };
@@ -505,6 +570,7 @@ const screens: Case = async () => {
 };
 
 const secrets: Case = async () => {
+  if (world.packaged) await world.keepWebLog();
   for (const name of ["web", "worker"]) {
     const log = readFileSync(world.log(name), "utf8");
     check(log.length > 0, `the log of the ${name} is empty`);
@@ -525,8 +591,39 @@ const CASES: Record<string, Case> = {
   hardlink,
   reread,
   screens,
+  ...(packaged && { "ssh-cut": sshCut }),
   secrets,
 };
+
+/** `--packaged`: the web, with nobody asking it anything for a minute, uses less than 128 MiB. */
+async function atRest() {
+  const LIMIT = 128;
+  await world.kill("worker");
+  await sleep(60_000);
+  const container = (await world.compose("ps", "--quiet", "freezarr")).trim();
+  const health = await world.run([
+    "docker",
+    "inspect",
+    "--format",
+    "{{.State.Health.Status}}",
+    container,
+  ]);
+  same(health.trim(), "healthy", "the container of the web");
+  const stats = await world.run([
+    "docker",
+    "stats",
+    "--no-stream",
+    "--format",
+    "{{.MemUsage}}",
+    container,
+  ]);
+  const found = /^([\d.]+)(KiB|MiB|GiB)/.exec(stats);
+  check(found, `docker stats says ${stats}`);
+  const scale = { KiB: 1 / 1024, MiB: 1, GiB: 1024 }[found[2] as "MiB"];
+  const used = Number(found[1]) * scale;
+  console.log(`e2e: the web at rest uses ${used.toFixed(1)} MiB`);
+  check(used < LIMIT, `the web at rest uses ${used} MiB, not less than ${LIMIT}`);
+}
 
 /** What a case that failed may have left open. */
 async function tidy() {
@@ -540,7 +637,7 @@ async function tidy() {
 }
 
 async function main(): Promise<number> {
-  const asked = process.argv.slice(2);
+  const asked = argv.filter((name) => name !== "--packaged");
   const unknown = asked.filter((name) => !Object.hasOwn(CASES, name));
   if (unknown.length > 0) {
     console.error(`e2e: unknown case ${unknown.join(", ")}: ${Object.keys(CASES).join(" ")}`);
@@ -571,6 +668,13 @@ async function main(): Promise<number> {
       await tidy().catch(() => {});
     }
   }
+  if (packaged && !stopping) {
+    await atRest().catch((error: Error) => {
+      if (stopping) return;
+      failed += 1;
+      console.log(`FAIL memory: ${error.message}`);
+    });
+  }
   // A run that was cut says nothing of how it ended.
   if (stopping) return 130;
   console.log(
@@ -579,6 +683,15 @@ async function main(): Promise<number> {
       : `e2e: ${failed} of ${names.length} cases failed`,
   );
   return failed === 0 ? 0 : 1;
+}
+
+/** `--apps`: leaves everything up until a signal, which is what ends it. */
+async function serveApps(): Promise<never> {
+  const folder = await world.startForInstaller();
+  console.log(`e2e: apps ready\n${folder}\nstop with: kill ${process.pid}`);
+  // A signal handler does not keep the process alive.
+  setInterval(() => {}, 3600_000);
+  return new Promise<never>(() => {});
 }
 
 let stopping = false;
@@ -597,7 +710,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 
 let status = 1;
 try {
-  status = await main();
+  status = appsOnly ? await serveApps() : await main();
 } catch (error) {
   if (!stopping) console.error(`e2e: ${(error as Error).message}`);
 } finally {

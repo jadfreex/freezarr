@@ -45,7 +45,7 @@ export class Web {
   constructor(private world: World) {}
 
   private get base() {
-    return `http://127.0.0.1:${this.world.ports.web}`;
+    return this.world.webUrl();
   }
 
   get origin() {
@@ -56,6 +56,7 @@ export class Web {
     const answer = await fetch(`${this.base}${path}`, {
       redirect: "manual",
       headers: { cookie: this.cookie },
+      ...this.world.tls(),
     });
     return { status: answer.status, page: await answer.text() };
   }
@@ -66,6 +67,7 @@ export class Web {
       redirect: "manual",
       headers: { origin: this.origin },
       body: new URLSearchParams({ password: this.world.password }),
+      ...this.world.tls(),
     });
     if (answer.status !== 303) throw new Error(`sign-in: ${answer.status}`);
     this.cookie = answer.headers.get("set-cookie")!.split(";")[0]!;
@@ -78,6 +80,7 @@ export class Web {
       redirect: "manual",
       headers: { origin: this.origin, cookie: this.cookie },
       body: new URLSearchParams([...form.fields, ...more]),
+      ...this.world.tls(),
     });
     return {
       status: answer.status,

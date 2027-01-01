@@ -42,6 +42,8 @@ export interface Job {
   /** Before deleting: 1 if Jellyfin showed a video of it, 0 if none, `null` if it is not known. */
   jellyfinSeen: number | null;
   updatedAt: number;
+  /** The newest task there was when it last stopped or changed step. */
+  lastTask: number;
 }
 
 export interface JobUnit {
@@ -79,7 +81,7 @@ const COLUMNS = `
   imdb_id AS imdbId, state, wait_reason AS waitReason, wait_data AS waitData, attempt,
   selection_hash AS selectionHash, confirmed_hash AS confirmedHash, verified_at AS verifiedAt,
   release_started_at AS releaseStartedAt, error_code AS errorCode, error_data AS errorData,
-  jellyfin_seen AS jellyfinSeen, updated_at AS updatedAt`;
+  jellyfin_seen AS jellyfinSeen, updated_at AS updatedAt, last_task AS lastTask`;
 
 function toJob(row: unknown): Job {
   const { waitData, errorCode, errorData, ...job } = row as Omit<
@@ -256,6 +258,12 @@ export function deletionAsked(db: Database, unit: string): boolean {
   return found !== null;
 }
 
+/** The id of the newest task. Ids only grow, whatever the clock does. */
+export const LAST_TASK = "(SELECT coalesce(max(id), 0) FROM tasks)";
+
+export const lastTask = (db: Database): number =>
+  (db.query(`SELECT ${LAST_TASK} AS id`).get() as { id: number }).id;
+
 export function addTask(db: Database, task: NewTask, now: number): void {
   db.query(
     `INSERT INTO tasks (job_id, kind, payload, created_at, updated_at)
@@ -364,8 +372,12 @@ export function move(
     );
     db.query(
       `UPDATE jobs SET state = ?, attempt = ?, wait_reason = NULL, wait_data = NULL,
-         error_code = NULL, error_data = NULL, updated_at = ? WHERE id = ?`,
+         error_code = NULL, error_data = NULL, updated_at = ?, last_task = ${LAST_TASK}
+       WHERE id = ?`,
     ).run(state, attempt, now, job.id);
+    if (event === "retry") {
+      db.query("UPDATE jobs SET verified_at = NULL WHERE id = ?").run(job.id);
+    }
     if (state === "done" || state === "cancelled") {
       db.query("UPDATE job_units SET active = 0 WHERE job_id = ?").run(job.id);
     }
@@ -407,13 +419,15 @@ export function waitFor(
   now: number,
 ): void {
   db.query(
-    "UPDATE jobs SET wait_reason = ?, wait_data = ?, updated_at = ? WHERE id = ?",
+    `UPDATE jobs SET wait_reason = ?, wait_data = ?, updated_at = ?, last_task = ${LAST_TASK}
+     WHERE id = ?`,
   ).run(reason, why === null ? null : JSON.stringify(why), now, job);
 }
 
 export function clearWait(db: Database, job: number, now: number): void {
   db.query(
-    "UPDATE jobs SET wait_reason = NULL, wait_data = NULL, updated_at = ? WHERE id = ?",
+    `UPDATE jobs SET wait_reason = NULL, wait_data = NULL, updated_at = ?,
+       last_task = ${LAST_TASK} WHERE id = ?`,
   ).run(now, job);
 }
 

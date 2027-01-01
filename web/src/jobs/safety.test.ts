@@ -113,14 +113,14 @@ describe("a copy that was verified long ago is read again", () => {
   });
 
   test.each([
-    ["at once", 0, false],
-    ["a day later", DAY, true],
-  ])("and before a copy is deleted, %s", async (_when, later, rehash) => {
+    ["at once", 0],
+    ["a day later", DAY],
+  ])("and always before a copy is deleted, %s", async (_when, later) => {
     const { id } = await broughtBack();
     await home.until(id, "awaiting_confirmation");
     home.world.now += later;
     await home.finish(id);
-    expect(given("delete_archive")).toMatchObject([{ rehash }]);
+    expect(given("delete_archive")).toMatchObject([{ rehash: true }]);
   });
 });
 
@@ -156,7 +156,7 @@ describe("the day is counted when a task is handed out, not when it is made", ()
     test.each([
       ["recheck_source", "within the day", 23 * HOUR, false],
       ["recheck_source", "two days later", 48 * HOUR, true],
-      ["delete_archive", "within the day", 23 * HOUR, false],
+      ["delete_archive", "within the day", 23 * HOUR, true],
       ["delete_archive", "two days later", 48 * HOUR, true],
     ] as const)("%s, %s", async (kind, _later, later, rehash) => {
       const { id, task } = await made(kind, handed);
@@ -301,21 +301,17 @@ describe("a deletion that goes on after it stopped looks again first", () => {
   });
 
   test.each([
-    ["at once", 0, [[false, false]]],
-    [
-      "eleven minutes later",
-      11 * MINUTE,
-      [
-        [false, false],
-        [true, false],
-      ],
-    ],
-  ])("a check is good for ten minutes: %s", async (_when, later, expected) => {
+    ["at once", 0],
+    ["eleven minutes later", 11 * MINUTE],
+  ])("a retry looks again and reads the copy: %s", async (_when, later) => {
     const { id } = await halfDeleted();
     home.world.now += later;
     await retry(id);
     await home.until(id, "done");
-    expect(rechecks()).toEqual(expected);
+    expect(rechecks()).toEqual([
+      [false, false],
+      [true, true],
+    ]);
   });
 
   test("an original that is not the same any more stops it", async () => {
@@ -394,6 +390,174 @@ describe("a deletion that goes on after it stopped looks again first", () => {
       [true, true],
     ]);
     expect(given("clean_source")).toHaveLength(1);
+  });
+});
+
+// What was checked before a job stopped says nothing of what there is after it.
+describe("what is done by hand while a job is stopped loses nothing", () => {
+  const removeCopy = () => home.world.disk.delete(MOVIE);
+
+  /** Some minutes of cycles, in which a check of before is still recent. */
+  async function goOn() {
+    const before = deletions();
+    for (let i = 0; i < 60; i++) await home.tick();
+    expect(paths()).toContain(VIDEO);
+    expect(deletions()).toEqual(before);
+  }
+
+  async function confirmed() {
+    const { id } = await asked();
+    await confirm(id, confirmation(id).selectionHash);
+    return id;
+  }
+
+  test("a retry right after the copy was removed", async () => {
+    home.world.deletes = false;
+    const id = await confirmed();
+    await home.until(id, "failed");
+    removeCopy();
+    home.world.deletes = true;
+    await home.ask(`/jobs/${id}/retry`);
+    await goOn();
+  });
+
+  test("a wait for an app, with the deletion started", async () => {
+    home.world.fault = (_app, request) =>
+      request.includes(" DELETE ") ? 503 : undefined;
+    const id = await confirmed();
+    await home.until(id, (job) => job.waitReason === "app_unreachable");
+    expect(home.job(id).releaseStartedAt).not.toBeNull();
+    removeCopy();
+    home.world.fault = () => undefined;
+    await goOn();
+  });
+
+  test("a restart of the web with the deletion started", async () => {
+    let cut = false;
+    await another({
+      wrap: (apps) => ({
+        ...apps,
+        radarr: apps.radarr && {
+          ...apps.radarr,
+          async deleteMovieFile() {
+            cut = true;
+            home.die();
+            await new Promise(() => {});
+          },
+        },
+      }),
+    });
+    const id = await confirmed();
+    await home.until(id, () => cut);
+    expect(home.job(id).releaseStartedAt).not.toBeNull();
+    removeCopy();
+    await goOn();
+  });
+
+  test("a restart of the web before the deletion started", async () => {
+    const id = await confirmed();
+    await home.until(id, "releasing");
+    expect(home.job(id).releaseStartedAt).toBeNull();
+    home.world.now += 5_000;
+    home.restart();
+    removeCopy();
+    await goOn();
+  });
+
+  test("a wait between the recheck and the listing", async () => {
+    // The first listing is that of the archive: it is the next one that has to fail.
+    const { id } = await asked();
+    home.worker.fails.set("inspect", { code: "busy", retryable: true });
+    await confirm(id, confirmation(id).selectionHash);
+    await home.until(id, (job) => job.waitReason === "busy");
+    expect(home.job(id).state).toBe("rechecking");
+    removeCopy();
+    await goOn();
+  });
+
+  test("a recheck asked before a wait and delivered after it", async () => {
+    const id = await confirmed();
+    await home.until(id, "rechecking");
+    await home.runner.cycle();
+    const task = (await home.worker.poll())!;
+    expect(task.kind).toBe("recheck_source");
+    // Offline while it cannot deliver.
+    home.worker.on = false;
+    home.world.now += 61_000;
+    await home.runner.cycle();
+    expect(home.job(id).waitReason).toBe("worker_offline");
+    await home.worker.answer(task);
+    removeCopy();
+    home.worker.on = true;
+    await goOn();
+  });
+
+  // The clock of the host set back, as by a correction of NTP: what was asked before the job
+  // stopped has a later date than what comes after it.
+  describe("with the clock set back an hour", () => {
+    const HOUR = 3_600_000;
+
+    test("a wait for an app, with the deletion started", async () => {
+      let back = HOUR;
+      home.world.fault = (_app, request) => {
+        if (!request.includes(" DELETE ")) return undefined;
+        home.world.now -= back;
+        back = 0;
+        return 503;
+      };
+      const id = await confirmed();
+      await home.until(id, (job) => job.waitReason === "app_unreachable");
+      removeCopy();
+      home.world.fault = () => undefined;
+      await goOn();
+    });
+
+    test("a retry right after the copy was removed", async () => {
+      home.world.deletes = false;
+      const id = await confirmed();
+      await home.until(id, "failed");
+      removeCopy();
+      home.world.deletes = true;
+      home.world.now -= HOUR;
+      await home.ask(`/jobs/${id}/retry`);
+      await goOn();
+    });
+
+    test("a restart of the web before the deletion started", async () => {
+      const id = await confirmed();
+      await home.until(id, "releasing");
+      expect(home.job(id).releaseStartedAt).toBeNull();
+      home.world.now -= HOUR;
+      home.restart();
+      removeCopy();
+      await goOn();
+    });
+
+    test("after the web started, one check is enough", async () => {
+      const { id } = await asked();
+      home.world.now -= HOUR;
+      await confirm(id, confirmation(id).selectionHash);
+      await home.until(id, "done");
+      expect(given("recheck_source")).toHaveLength(1);
+    });
+  });
+
+  test("a video copied back by hand is read before the copy goes", async () => {
+    const movie = home.world.addMovie();
+    await home.finish(await home.archiveMovie(movie.id));
+    const id = await home.ofUnits("restore", MOVIE);
+    await home.until(id, "checking_library");
+    const good = home.world.library.get(VIDEO)!;
+    home.world.library.delete(VIDEO);
+    await home.until(id, "failed");
+    expect(home.job(id).error?.code).toBe("videos_changed");
+    // With its size and date, which is all that is compared without reading it.
+    const damaged = { ...good, ino: "999999", content: "damaged by hand" };
+    home.world.library.set(VIDEO, damaged);
+    await home.ask(`/jobs/${id}/retry`);
+    await home.confirm(id);
+    await home.until(id, () => given("delete_archive").length > 0);
+    expect(given("delete_archive")[0]).toMatchObject({ rehash: true });
   });
 });
 

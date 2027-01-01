@@ -20,9 +20,12 @@ use clap::{Parser, Subcommand};
 
 use crate::protocol::UnitPath;
 
+/// What `--version` says: the version and the protocol, which the web and the agent have to share.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 1)");
+
 /// Archives movies and seasons to an external disk and brings them back.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Cli {
     /// The configuration, by default ~/.config/freezarr/worker.toml.
     #[arg(long, global = true)]
@@ -121,6 +124,12 @@ mod tests {
     #[test]
     fn command_line_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_version_names_the_protocol() {
+        let protocol = format!("(protocol {})", protocol::PROTOCOL);
+        assert!(VERSION.ends_with(&protocol), "{VERSION}");
     }
 
     #[test]

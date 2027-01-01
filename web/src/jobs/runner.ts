@@ -18,7 +18,7 @@ import {
   finishArchive,
   need,
   reassess,
-  RECHECK_GOOD_MS,
+  recent,
   release,
 } from "./release";
 import { askDelete, findTitle, importStep, startRestore } from "./restore";
@@ -35,6 +35,7 @@ import {
   type JobFile,
   jobsIn,
   keepArchive,
+  lastTask,
   move,
   type NewTask,
   openJobs,
@@ -64,7 +65,12 @@ export class Runner {
   /** When the titles that are missing were last asked for. */
   private titledAt = Number.NEGATIVE_INFINITY;
 
-  constructor(private ctx: Context) {}
+  /** What was checked before the web started is not trusted. */
+  private startedTask: number;
+
+  constructor(private ctx: Context) {
+    this.startedTask = lastTask(ctx.db);
+  }
 
   /**
    * One step of every open job that is not already in one. A step that takes long does not stop
@@ -207,7 +213,7 @@ export class Runner {
         (t) =>
           t.payload.kind === "inspect" &&
           t.result?.status === "ok" &&
-          t.createdAt > job.updatedAt,
+          t.id > job.lastTask,
       )
     ) {
       return reassess(this.ctx, job);
@@ -278,8 +284,7 @@ export class Runner {
         }
         return;
       case "rechecking":
-        if (this.checked(job, files, 0))
-          move(db, job, "rechecked", clock.now());
+        if (this.checked(job, files)) move(db, job, "rechecked", clock.now());
         return;
       case "releasing": {
         // Nothing is deleted while the disk with the other copy is not known to be there.
@@ -288,9 +293,12 @@ export class Runner {
           block(this.ctx, job, reason, null);
           return;
         }
-        // One that goes on after it stopped looks again first, unless it just did.
-        const since = clock.now() - RECHECK_GOOD_MS;
-        if (job.releaseStartedAt !== null && !this.checked(job, files, since)) {
+        // One that goes on after it stopped looks again first.
+        if (job.releaseStartedAt !== null) {
+          if (!this.checked(job, files)) return;
+        } else if (!this.recheckedSince(job, this.startedTask)) {
+          // Checked before the web started. A wait already sends it back (`block`).
+          move(db, job, "stale", clock.now());
           return;
         }
         return release(this.ctx, job);
@@ -316,14 +324,23 @@ export class Runner {
 
   /**
    * Before anything is deleted: the originals and the copy are compared, and then the
-   * library is listed, as the check of seeding needs the links that there are now. Whether both were done, with
-   * the first one since `since`; if not, the one that is missing is asked for.
+   * library is listed, as the check of seeding needs the links that there are now.
+   * Whether both were done; if not, the one that is missing is asked for.
+   *
+   * A check counts only if it was asked for after the job last stopped (a retry, a wait) and after
+   * the web started, as anything may have been done by hand meanwhile, and ended a short while
+   * ago. `lastTask` is the newest task there was when it last stopped or changed step.
    */
-  private checked(job: Job, files: JobFile[], since: number): boolean {
+  private checked(job: Job, files: JobFile[]): boolean {
+    const asked = Math.max(job.lastTask, this.startedTask);
+    const now = this.ctx.clock.now();
     const tasks = tasksOf(this.ctx.db, job.id);
     const done = tasks.filter((t) => t.result?.status === "ok");
     const recheck = done.findLast(
-      (t) => t.payload.kind === "recheck_source" && t.updatedAt >= since,
+      (t) =>
+        t.payload.kind === "recheck_source" &&
+        t.id > asked &&
+        recent(t.updatedAt, now),
     );
     if (recheck === undefined) {
       this.give(job, () => this.recheck(job, files));
@@ -334,6 +351,16 @@ export class Runner {
     );
     if (!listed) this.give(job, () => this.inspection(job));
     return listed;
+  }
+
+  /** Whether a check asked for after that task ended well. */
+  private recheckedSince(job: Job, task: number): boolean {
+    return tasksOf(this.ctx.db, job.id).some(
+      (t) =>
+        t.id > task &&
+        t.payload.kind === "recheck_source" &&
+        t.result?.status === "ok",
+    );
   }
 
   /** Before asking to delete a copy: the disk is read, then the library. */
@@ -411,12 +438,13 @@ export class Runner {
       invalidate(db, job, null, clock.now());
       return;
     }
-    const rehash = job.kind === "discard" || unverified(job, clock.now());
+    // Always read again. The library is not only ours, and what was put there with the size
+    // and the date of the copy is not told apart without reading it.
     this.give(job, () => ({
       kind: "delete_archive",
       job_id: job.id,
       units: list.map(({ task }) => task),
-      rehash,
+      rehash: true,
     }));
   }
 
