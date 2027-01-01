@@ -64,13 +64,16 @@ for (const [id, crate] of sorted) {
     texts.set(text, [...(texts.get(text) ?? []), `${id} (${file})`]);
   }
 }
-// A crate that ships no license text has to be looked at by a person.
+// A crate that ships no license text has to be looked at by a person, who finds its copyright line.
+// That of ts-rs is the one of the LICENSE of its repository (github.com/Aleph-Alpha/ts-rs, v12.0.0).
 const known = ["ts-rs-12.0.1"];
 const unknown = without.filter((id) => !known.includes(id));
 if (unknown.length) throw new Error(`no license file: ${unknown.join(", ")}`);
 
 const rule = "=".repeat(80);
-const mit = `Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+const mit = `Copyright (c) 2020 Aleph Alpha GmbH
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction,
 including without limitation the rights to use, copy, modify, merge, publish, distribute,
 sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
@@ -102,6 +105,8 @@ Copyright (c) The Rust Project Developers. Apache-2.0 OR MIT; both texts are abo
 for it. The notices of what it is built from are in the file COPYRIGHT-library.html of the Rust
 toolchain, which each release of freezarr carries beside the binary.`,
   `${rule}\nmusl (the C library linked into the binary)\n${rule}\n\n${clean(
+    // The one of musl 1.2.5, the libc.a of the Rust of worker/Dockerfile.dev, from
+    // https://musl.libc.org/releases/musl-1.2.5.tar.gz. A new toolchain may link another.
     await Bun.file(join(root, "scripts/notices/musl-COPYRIGHT")).text(),
   )}`,
 ];

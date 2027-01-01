@@ -4325,6 +4325,8 @@ DEALINGS IN THE SOFTWARE.
 ts-rs-12.0.1 ships no license file. It is MIT, by Moritz Bischof and contributors.
 ================================================================================
 
+Copyright (c) 2020 Aleph Alpha GmbH
+
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction,
 including without limitation the rights to use, copy, modify, merge, publish, distribute,
@@ -4428,7 +4430,6 @@ Kylie McClain
 Leah Neukirchen
 Luca Barbato
 Luka Perkov
-Lynn Ochs
 M Farkas-Dyck (Strake)
 Mahesh Bodapati
 Markus Wichmann
@@ -4458,6 +4459,7 @@ Stefan O'Rear
 Szabolcs Nagy
 Timo Teräs
 Trutz Behn
+Valentin Ochs
 Will Dietz
 William Haddon
 William Pitcock
@@ -4497,7 +4499,7 @@ domain. The code also comes with a fallback permissive license for use
 in jurisdictions that may not recognize the public domain.
 
 The smoothsort implementation (src/stdlib/qsort.c) is Copyright © 2011
-Lynn Ochs and is licensed under an MIT-style license.
+Valentin Ochs and is licensed under an MIT-style license.
 
 The x86_64 port was written by Nicholas J. Kain and is licensed under
 the standard MIT terms.

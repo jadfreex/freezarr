@@ -41,7 +41,7 @@ In an empty folder, download the binary and its SHA-256, and check them:
 ```bash
 curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freezarr-worker-x86_64-linux
 curl -fsSLO https://github.com/jadfreex/freezarr/releases/download/v0.1.1/freezarr-worker-x86_64-linux.sha256
-sha256sum -c freezarr-worker-x86_64-linux.sha256   # freezarr-worker-x86_64-linux: OK
+LC_ALL=C sha256sum -c freezarr-worker-x86_64-linux.sha256   # freezarr-worker-x86_64-linux: OK
 mv freezarr-worker-x86_64-linux freezarr-worker
 ```
 
@@ -343,5 +343,7 @@ Update both parts to the same version. If the web and the worker speak different
 
 - **From a release:** download the new binary and check it as in step 1, install it on **both** machines, change the tag of the image in `compose.yml`, then `docker compose up -d`, which downloads it.
 - **From source:** build the new binary and image, install the binary on **both** machines, load the image with `docker save | docker load` and change its tag in `compose.yml`, then `docker compose up -d`.
+
+**From the first version**, which was only built from source, the image has another name. In `compose.yml`, replace the whole value of `image:`, not only its tag, with `ghcr.io/jadfreex/freezarr-web:0.1.1`, and remove the line `pull_policy: never` and the comment above it.
 
 In both cases, then `systemctl --user restart freezarr-worker` on the disk host.
