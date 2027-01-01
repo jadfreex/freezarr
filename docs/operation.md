@@ -176,7 +176,7 @@ With the folder gone, press **Retry** if the archive job is still there as faile
 
 **What is not read again before an original is deleted.** The originals are compared by size, date and inode, not by content: a video of the library rewritten in place with all three the same, while a job waits, is deleted, and the copy has the content of before. And the copy is read again only 24 hours after it was verified, or after **Retry**: if the disk damages it before that without changing its size, the original is deleted all the same. While a job is archiving, do not edit its files, in the library or on the disk. If you suspect the disk, do not confirm: cancel, stop the service and run `verify <unit>`.
 
-**A clock that was set back** on the host of the web: a job that waits is not looked at again until the clock passes the time at which it began to wait. Nothing is lost.
+**A clock that was set back** on the host of the web: a job that waits is not looked at again until the clock passes the time at which it began to wait. Nothing is lost by that. And if a copy was verified while the clock was ahead, the 24 hours above last longer, by as much as it was ahead.
 
 **Folders.** Empty folders are not kept, nor the dates and permissions of the folders of the library: what comes back gets folders with `--dir-mode`.
 
