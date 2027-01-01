@@ -22,9 +22,7 @@ name: freezarr
 services:
   # Its name is what the reverse proxy uses, and the only one it has on the shared network.
   freezarr:
-    image: freezarr-web:0.1.0
-    # The image is loaded by hand: there is no registry to ask.
-    pull_policy: never
+    image: ghcr.io/jadfreex/freezarr-web:0.1.1
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

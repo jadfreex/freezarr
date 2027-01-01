@@ -1,0 +1,50 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  check:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # the release and its files
+      packages: write # the image in ghcr.io
+    steps:
+      - name: Stop if this release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "There is already a release of $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: scripts/release.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/release"
+      - name: Push the image, and see that what is pulled carries its notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/jadfreex/freezarr-web:${GITHUB_REF_NAME#v}
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          docker rmi "$image"
+          docker pull "$image"
+          docker run --rm --network none "$image" ls /usr/share/licenses/freezarr
+          docker run --rm --network none "$image" sh -c 'cd /usr/share/licenses/freezarr && test -s LICENSE && test -s THIRD_PARTY_NOTICES.md'
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
