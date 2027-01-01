@@ -29,6 +29,10 @@ The web is configured with environment variables only, and each secret may inste
 
 `scripts/e2e/run.sh` runs the whole of freezarr against real apps in throwaway containers, and `--packaged` does it with what is installed. `scripts/e2e/ssh.sh` tests the worker over real SSH, in a throwaway container with its own `sshd` and the limited key. It downloads packages to build that container, so `check.sh` leaves it out.
 
+## AI disclosure
+
+Freezarr was developed with AI assistance, using Claude Sonnet 5.6 and Claude Opus 5.6.
+
 ## License
 
 [GPL-3.0-only](LICENSE).
