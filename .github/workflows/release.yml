@@ -19,6 +19,15 @@ jobs:
       contents: write # the release and its files
       packages: write # the image in ghcr.io
     steps:
+      - name: Stop if this release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate -q '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "There is already a release of $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

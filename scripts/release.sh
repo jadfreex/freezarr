@@ -29,4 +29,20 @@ docker run --rm "$dev" sh -c 'cat "$(rustc --print sysroot)/share/doc/rust/COPYR
   > "$out/COPYRIGHT-library.html"
 (cd "$out" && sha256sum "$binary" > "$binary.sha256")
 
-docker build -t "ghcr.io/jadfreex/freezarr-web:$version" "$root/web"
+docker build -t "ghcr.io/jadfreex/freezarr-web:$version" \
+  --build-arg VERSION="$version" \
+  --build-arg REVISION="$(git -C "$root" rev-parse HEAD)" \
+  --build-arg CREATED="$(git -C "$root" log -1 --format=%cI)" \
+  "$root/web"
+
+# The notices of the image list the packages it holds.
+packages=$(docker run --rm --network none "ghcr.io/jadfreex/freezarr-web:$version" cat /lib/apk/db/installed |
+  awk -F: '/^$/ { if (p) print p, v, l, c, o; p = "" }
+    { x = substr($0, 3) } /^P:/ { p = x } /^V:/ { v = x } /^L:/ { l = x } /^c:/ { c = x } /^o:/ { o = x }
+    END { if (p) print p, v, l, c, o }' | sort)
+listed=$(sed -nE 's#^\| ([^ ]+) +\| ([^ ]+) +\| (.*[^ ]) +\| <.*/tree/([0-9a-f]+)/main/([^>]+)> +\|$#\1 \2 \3 \4 \5#p' \
+  "$root/web/THIRD_PARTY_NOTICES.md" | sort)
+if [[ -z $packages ]] || ! diff <(echo "$listed") <(echo "$packages") >&2; then
+  echo 'web/THIRD_PARTY_NOTICES.md does not list the packages of the image' >&2
+  exit 1
+fi

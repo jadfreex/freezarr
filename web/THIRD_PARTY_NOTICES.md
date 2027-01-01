@@ -34,4 +34,4 @@ Each link is the exact recipe the package was built from.
 | ssl_client             | 1.37.0-r31  | GPL-2.0-only                              | <https://gitlab.alpinelinux.org/alpine/aports/-/tree/c3ef5d10e6ef6528852c51f0564963e2f8c1be19/main/busybox>           |
 | zlib                   | 1.3.2-r1    | Zlib                                      | <https://gitlab.alpinelinux.org/alpine/aports/-/tree/0afa2da0e8c8051c6f8f64a7a388e5a259904245/main/zlib>              |
 
-The sources of these packages: <https://distfiles.alpinelinux.org/distfiles/v3.24/>
+The sources of `alpine-baselayout`, `alpine-baselayout-data`, `alpine-keys` and `alpine-release` are in their recipes. Those of the other packages are in <https://distfiles.alpinelinux.org/distfiles/v3.24/>, and their patches in their recipes.

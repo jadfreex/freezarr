@@ -4,8 +4,18 @@
 # Pinned by digest: THIRD_PARTY_NOTICES.md lists what this very image holds.
 FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
 
-LABEL org.opencontainers.image.source=https://github.com/jadfreex/freezarr
-LABEL org.opencontainers.image.licenses=GPL-3.0-only
+# All of them: the base brings its own, which would speak of Bun. scripts/release.sh gives the last three.
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title=freezarr-web \
+  org.opencontainers.image.description="The web of freezarr: archives movies and seasons from an *arr stack to an external disk, and brings them back" \
+  org.opencontainers.image.url=https://github.com/jadfreex/freezarr \
+  org.opencontainers.image.source=https://github.com/jadfreex/freezarr \
+  org.opencontainers.image.licenses=GPL-3.0-only \
+  org.opencontainers.image.version=$VERSION \
+  org.opencontainers.image.revision=$REVISION \
+  org.opencontainers.image.created=$CREATED
 
 WORKDIR /app
 COPY src src
